@@ -25,15 +25,41 @@ fn main() -> eframe::Result {
     )
 }
 
+fn dark_theme(ctx: &egui::Context) {
+    use egui::{Color32, Stroke, vec2};
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        for font in style.text_styles.values_mut() {
+            font.size = 14.0;
+        }
+        style.spacing.item_spacing = vec2(10.0, 8.0);
+        style.spacing.button_padding = vec2(12.0, 6.0);
+        style.spacing.menu_margin = egui::Margin::same(20);
+
+        let v = &mut style.visuals;
+        v.panel_fill = Color32::from_gray(14);
+        v.window_fill = Color32::from_gray(22);
+        v.error_fg_color = Color32::from_rgb(235, 110, 110);
+        v.weak_text_color = Some(Color32::from_gray(135));
+        v.selection.bg_fill = Color32::from_gray(45);
+        v.selection.stroke.color = Color32::WHITE;
+        v.widgets.noninteractive.bg_stroke = Stroke::NONE;
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(200);
+        v.widgets.inactive.fg_stroke.color = Color32::from_gray(200);
+        v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(100));
+    });
+}
+
 struct CleanerApp {
     home: std::path::PathBuf,
     tab: Tab,
     junk: Vec<Category>,
     apps: Vec<AppEntry>,
-    mem: Vec<memory::MemApp>,
+    mem: Option<memory::MemScan>,
     junk_ready: bool,
     apps_ready: bool,
-    mem_ready: bool,
     busy: bool,
     rx: Option<Receiver<Msg>>,
     confirm: Option<Confirm>,
@@ -50,7 +76,7 @@ enum Tab {
 enum Msg {
     Junk(Vec<Category>),
     Apps(Vec<AppEntry>),
-    Mem(Result<Vec<memory::MemApp>, String>),
+    Mem(Result<memory::MemScan, String>),
     Done(Vec<String>),
 }
 
@@ -71,16 +97,16 @@ enum Job {
 }
 
 impl CleanerApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        dark_theme(&cc.egui_ctx);
         Self {
             home: safe::home_dir(),
             tab: Tab::Junk,
             junk: Vec::new(),
             apps: Vec::new(),
-            mem: Vec::new(),
+            mem: None,
             junk_ready: false,
             apps_ready: false,
-            mem_ready: false,
             busy: false,
             rx: None,
             confirm: None,
@@ -131,11 +157,9 @@ impl CleanerApp {
                 self.apps_ready = true;
                 self.status = format!("{n} apps.");
             }
-            Msg::Mem(Ok(apps)) => {
-                let n = apps.len();
-                self.mem = apps;
-                self.mem_ready = true;
-                self.status = format!("{n} apps en ejecución.");
+            Msg::Mem(Ok(scan)) => {
+                self.status = format!("{} apps en ejecución.", scan.apps.len());
+                self.mem = Some(scan);
             }
             Msg::Mem(Err(e)) => self.status = e,
             Msg::Done(errors) => {
@@ -227,14 +251,18 @@ impl CleanerApp {
         };
         match confirm {
             Confirm::Quit { name } => {
-                let known = self.mem.iter().any(|app| app.name == name);
+                let known = self.mem.iter().flat_map(|m| &m.apps).any(|app| app.name == name);
                 if !known {
                     self.status = "Esa app ya no está en la lista.".into();
                     return;
                 }
-                self.spawn(move || match memory::quit(&name) {
-                    Ok(()) => Msg::Done(Vec::new()),
-                    Err(e) => Msg::Done(vec![e]),
+                let home = self.home.clone();
+                self.spawn(move || {
+                    Msg::Mem(memory::quit(&name).and_then(|()| {
+                        // shortcut: espera fija a que la app salga, sondear el proceso si alguna tarda más.
+                        std::thread::sleep(Duration::from_secs(2));
+                        memory::scan(&home)
+                    }))
                 });
             }
             Confirm::Trash { job, .. } => {
@@ -260,17 +288,24 @@ impl eframe::App for CleanerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("tabs").show(ui, |ui| {
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(24, 14));
+        egui::Panel::top("tabs").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Junk, "Basura");
                 ui.selectable_value(&mut self.tab, Tab::Apps, "Apps");
                 ui.selectable_value(&mut self.tab, Tab::Memory, "Memoria");
-                ui.separator();
+                ui.add_space(24.0);
                 let analyze = ui.add_enabled(!self.busy, egui::Button::new("Analizar"));
                 if analyze.clicked() {
                     self.analyze();
                 }
-                if self.tab != Tab::Memory {
+                if self.tab == Tab::Memory {
+                    let purge = ui.add_enabled(!self.busy, egui::Button::new("Limpiar caché"));
+                    if purge.clicked() {
+                        let home = self.home.clone();
+                        self.spawn(move || Msg::Mem(memory::purge().and_then(|()| memory::scan(&home))));
+                    }
+                } else {
                     let trash = ui.add_enabled(!self.busy, egui::Button::new("Mover a la papelera"));
                     if trash.clicked() {
                         self.ask_trash();
@@ -279,14 +314,14 @@ impl eframe::App for CleanerApp {
             });
         });
 
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.label(&self.status);
+        egui::Panel::bottom("status").frame(frame).show(ui, |ui| {
+            ui.weak(&self.status);
         });
 
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.tab {
             Tab::Junk => junk_ui(ui, &mut self.junk, self.junk_ready),
             Tab::Apps => apps_ui(ui, &mut self.apps, self.apps_ready),
-            Tab::Memory => mem_ui(ui, &self.mem, self.mem_ready, self.busy, &mut self.confirm),
+            Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm),
         });
 
         let answer = confirm_ui(ui.ctx(), &self.confirm, self.busy);
@@ -298,6 +333,13 @@ impl eframe::App for CleanerApp {
     }
 }
 
+/// Ancho fijo para que los tamaños queden en columna.
+fn size_text(bytes: u64) -> egui::RichText {
+    egui::RichText::new(format!("{:>9} ", junk::fmt_bytes(bytes)))
+        .monospace()
+        .weak()
+}
+
 fn junk_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
     if !ready {
         ui.label("Analiza para ver cachés, registros, papelera, Xcode, Cargo, npm y Firefox.");
@@ -307,23 +349,21 @@ fn junk_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
         ui.label("Nada que limpiar.");
         return;
     }
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         for cat in cats {
-            ui.heading(cat.name);
+            ui.strong(cat.name);
             if !cat.note.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(200, 80, 80), &cat.note);
+                ui.colored_label(ui.visuals().error_fg_color, &cat.note);
             }
             for item in &mut cat.items {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut item.checked, "");
-                    ui.monospace(junk::fmt_bytes(item.bytes));
-                    ui.label(&item.label);
+                    ui.checkbox(&mut item.checked, (size_text(item.bytes), &item.label));
                     if let Some(err) = &item.error {
-                        ui.colored_label(egui::Color32::from_rgb(200, 80, 80), err);
+                        ui.colored_label(ui.visuals().error_fg_color, err);
                     }
                 });
             }
-            ui.separator();
+            ui.add_space(16.0);
         }
     });
 }
@@ -337,24 +377,21 @@ fn apps_ui(ui: &mut egui::Ui, apps: &mut [AppEntry], ready: bool) {
         ui.label("No hay apps en /Applications ni en ~/Applications.");
         return;
     }
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         for app in apps {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut app.checked, "");
-                ui.monospace(junk::fmt_bytes(app.bytes));
-                ui.strong(&app.name);
+                ui.checkbox(&mut app.checked, (size_text(app.bytes), &app.name));
                 ui.weak(&app.bundle_id);
             });
             if app.checked {
                 if app.leftovers.is_empty() {
-                    ui.label("    Sin restos conocidos.");
+                    ui.weak("    Sin restos conocidos.");
                 }
                 for left in &mut app.leftovers {
                     ui.horizontal(|ui| {
                         ui.add_space(28.0);
-                        ui.checkbox(&mut left.checked, "");
-                        ui.monospace(junk::fmt_bytes(left.bytes));
-                        ui.label(left.path.display().to_string());
+                        let path = left.path.display().to_string();
+                        ui.checkbox(&mut left.checked, (size_text(left.bytes), path));
                     });
                 }
             }
@@ -364,31 +401,39 @@ fn apps_ui(ui: &mut egui::Ui, apps: &mut [AppEntry], ready: bool) {
 
 fn mem_ui(
     ui: &mut egui::Ui,
-    apps: &[memory::MemApp],
-    ready: bool,
+    scan: &Option<memory::MemScan>,
     busy: bool,
     confirm: &mut Option<Confirm>,
 ) {
-    ui.label("Cerrar la app es lo único que libera RAM de forma real. macOS vuelve a llenar la caché si la tiras.");
-    if !ready {
-        ui.label("Analiza para ver las apps de usuario ordenadas por memoria.");
+    ui.weak("La memoria comprimida solo se libera cerrando apps. Limpiar la caché pide tu contraseña, y macOS la vuelve a llenar con el uso.");
+    let Some(memory::MemScan { apps, compressed, cached, free }) = scan else {
+        ui.label("Analiza para ver la memoria comprimida, la caché y las apps que más ocupan.");
         return;
-    }
+    };
+    ui.horizontal(|ui| {
+        for (name, bytes) in [("Comprimida", compressed), ("Caché", cached), ("Libre", free)] {
+            ui.weak(name);
+            ui.strong(junk::fmt_bytes(*bytes));
+            ui.add_space(16.0);
+        }
+    });
+    ui.add_space(8.0);
     if apps.is_empty() {
         ui.label("Ninguna app de usuario en ejecución.");
         return;
     }
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         for app in apps {
             ui.horizontal(|ui| {
-                ui.monospace(junk::fmt_bytes(app.rss_bytes));
-                ui.label(&app.name);
                 let close = ui.add_enabled(!busy, egui::Button::new("Cerrar"));
                 if close.clicked() {
                     *confirm = Some(Confirm::Quit {
                         name: app.name.clone(),
                     });
                 }
+                ui.label(size_text(app.bytes));
+                ui.label(&app.name);
+                ui.weak(format!("{} comprimida", junk::fmt_bytes(app.compressed)));
             });
         }
     });
@@ -432,28 +477,30 @@ fn confirm_ui(ctx: &egui::Context, confirm: &Option<Confirm>, busy: bool) -> Opt
         ),
     };
     let empty = matches!(confirm, Confirm::Trash { count: 0, .. });
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(body);
-            ui.horizontal(|ui| {
-                if !empty {
-                    let label = if matches!(confirm, Confirm::Quit { .. }) {
-                        "Cerrar"
-                    } else {
-                        "Mover a la papelera"
-                    };
-                    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                        answer = Some(true);
-                    }
+    let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+        ui.set_max_width(360.0);
+        ui.strong(title);
+        ui.label(body);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if !empty {
+                let label = if matches!(confirm, Confirm::Quit { .. }) {
+                    "Cerrar"
+                } else {
+                    "Mover a la papelera"
+                };
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    answer = Some(true);
                 }
-                if ui.button("Cancelar").clicked() {
-                    answer = Some(false);
-                }
-            });
+            }
+            if ui.button("Cancelar").clicked() {
+                answer = Some(false);
+            }
         });
+    });
+    if modal.should_close() {
+        answer = Some(false);
+    }
     answer
 }
 
