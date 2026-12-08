@@ -1,0 +1,9 @@
+[package]
+name = "cleanmymackbook"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.0"
+plist = "1.10.5"
+trash = "5.4.0"
