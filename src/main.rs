@@ -77,7 +77,8 @@ enum Msg {
     Junk(Vec<Category>),
     Apps(Vec<AppEntry>),
     Mem(Result<memory::MemScan, String>),
-    Done(Vec<String>),
+    /// Resultado de borrar y la lista ya actualizada.
+    Done(String, Box<Msg>),
 }
 
 enum Confirm {
@@ -162,12 +163,13 @@ impl CleanerApp {
                 self.mem = Some(scan);
             }
             Msg::Mem(Err(e)) => self.status = e,
-            Msg::Done(errors) => {
-                self.status = if errors.is_empty() {
-                    "Hecho.".into()
-                } else {
-                    errors.join(" · ")
-                };
+            Msg::Done(status, fresh) => {
+                self.apply(*fresh);
+                // Nada marcado: no volver a marcar lo que el usuario descartó.
+                for item in self.junk.iter_mut().flat_map(|c| &mut c.items) {
+                    item.checked = false;
+                }
+                self.status = status;
             }
         }
     }
@@ -268,11 +270,27 @@ impl CleanerApp {
             Confirm::Trash { job, .. } => {
                 let home = self.home.clone();
                 self.spawn(move || {
-                    let errors = match job {
-                        Job::Junk(paths) => junk::trash_paths(&home, &paths),
-                        Job::Uninstall(items) => apps::trash_uninstalls(&home, &items),
+                    let (moved, errors, fresh) = match job {
+                        Job::Junk(paths) => (
+                            paths.iter().any(|path| !safe::is_in_trash(&home, path)),
+                            junk::trash_paths(&home, &paths),
+                            Msg::Junk(junk::scan(&home)),
+                        ),
+                        Job::Uninstall(items) => (
+                            true,
+                            apps::trash_uninstalls(&home, &items),
+                            Msg::Apps(apps::scan(&home)),
+                        ),
                     };
-                    Msg::Done(errors)
+                    let mut status = if errors.is_empty() {
+                        "Hecho.".to_string()
+                    } else {
+                        errors.join(" · ")
+                    };
+                    if moved {
+                        status += " Lo movido ocupa espacio hasta que vacíes la Papelera.";
+                    }
+                    Msg::Done(status, Box::new(fresh))
                 });
             }
         }
@@ -349,9 +367,26 @@ fn junk_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
         ui.label("Nada que limpiar.");
         return;
     }
+    let blocked = |c: &Category| {
+        c.note == junk::NO_ACCESS || c.items.iter().any(|i| i.error.as_deref() == Some(junk::NO_ACCESS))
+    };
+    if cats.iter().any(blocked) {
+        ui.weak("Para incluir lo bloqueado: Ajustes > Privacidad y seguridad > Acceso total al disco. Con cargo run, el permiso es para tu terminal.");
+        ui.add_space(8.0);
+    }
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         for cat in cats {
-            ui.strong(cat.name);
+            let mut usable = cat.items.iter().filter(|i| i.error.is_none()).peekable();
+            if usable.peek().is_none() {
+                ui.strong(cat.name);
+            } else {
+                let mut all = usable.all(|i| i.checked);
+                if ui.checkbox(&mut all, egui::RichText::new(cat.name).strong()).changed() {
+                    for item in &mut cat.items {
+                        item.checked = all && item.error.is_none();
+                    }
+                }
+            }
             if !cat.note.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color, &cat.note);
             }
@@ -406,12 +441,18 @@ fn mem_ui(
     confirm: &mut Option<Confirm>,
 ) {
     ui.weak("La memoria comprimida solo se libera cerrando apps. Limpiar la caché pide tu contraseña, y macOS la vuelve a llenar con el uso.");
-    let Some(memory::MemScan { apps, compressed, cached, free }) = scan else {
+    let Some(memory::MemScan { apps, total, used, compressed, cached, free }) = scan else {
         ui.label("Analiza para ver la memoria comprimida, la caché y las apps que más ocupan.");
         return;
     };
     ui.horizontal(|ui| {
-        for (name, bytes) in [("Comprimida", compressed), ("Caché", cached), ("Libre", free)] {
+        for (name, bytes) in [
+            ("Apps y sistema", used),
+            ("Comprimida", compressed),
+            ("Caché", cached),
+            ("Libre", free),
+            ("Total", total),
+        ] {
             ui.weak(name);
             ui.strong(junk::fmt_bytes(*bytes));
             ui.add_space(16.0);

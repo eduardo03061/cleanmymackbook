@@ -31,7 +31,7 @@ pub fn scan(home: &Path) -> Vec<AppEntry> {
     let mut apps = Vec::new();
     collect(&PathBuf::from("/Applications"), home, &mut apps);
     collect(&home.join("Applications"), home, &mut apps);
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|app| std::cmp::Reverse(app.bytes));
     apps
 }
 
@@ -85,13 +85,17 @@ pub fn trash_uninstalls(home: &Path, items: &[Uninstall]) -> Vec<String> {
     let mut errors = Vec::new();
     let exe = std::env::current_exe().ok();
     for item in items {
+        // Si la app no se va, sus datos tampoco.
         if let Some(path) = &item.bundle_path {
             if exe.as_ref().is_some_and(|exe| exe.starts_with(path)) {
                 errors.push("no borro la app que está en ejecución".into());
+                continue;
             } else if !safe::is_user_app(home, path) {
                 errors.push(format!("ruta no permitida: {}", path.display()));
+                continue;
             } else if let Err(e) = trash_one(path) {
                 errors.push(format!("{}: {e}", path.display()));
+                continue;
             }
         }
         let allowed = leftover_paths(home, &item.bundle_id, &item.match_name);
@@ -233,6 +237,26 @@ fn unsafe_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_uninstall_keeps_leftovers() {
+        let home = std::env::temp_dir().join(format!("cmm-uninstall-{}", std::process::id()));
+        let prefs = home.join("Library/Preferences/com.test.cmm.plist");
+        std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+        std::fs::write(&prefs, "x").unwrap();
+        // Una ruta no permitida y una permitida que no existe: las dos fallan sin tocar nada.
+        for app in ["/nope/Cmm.app".into(), PathBuf::from("/Applications/cmm-no-existe.app")] {
+            let item = Uninstall {
+                bundle_path: Some(app),
+                bundle_id: "com.test.cmm".into(),
+                match_name: "cmm-test".into(),
+                leftovers: vec![prefs.clone()],
+            };
+            assert_eq!(trash_uninstalls(&home, &[item]).len(), 1);
+            assert!(prefs.exists());
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn leftovers_stay_on_the_allowlist() {

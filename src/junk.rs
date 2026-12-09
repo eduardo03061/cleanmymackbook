@@ -1,6 +1,14 @@
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 use crate::safe;
+
+pub const NO_ACCESS: &str = "Falta Acceso total al disco";
+
+/// EPERM es la privacidad de macOS; EACCES (permisos normales) no se arregla con ese ajuste.
+fn explain(e: &std::io::Error) -> String {
+    if e.raw_os_error() == Some(1) { NO_ACCESS.into() } else { e.to_string() }
+}
 
 pub struct Item {
     pub label: String,
@@ -31,6 +39,14 @@ pub fn scan(home: &Path) -> Vec<Category> {
         firefox(home),
     ];
     cats.retain(|c| !c.items.is_empty() || !c.note.is_empty());
+    for cat in &mut cats {
+        cat.items.sort_by_key(|i| Reverse(i.bytes));
+        for item in &mut cat.items {
+            // La papelera se borra de verdad: solo si el usuario la marca.
+            item.checked &= !safe::is_in_trash(home, &item.path);
+        }
+    }
+    cats.sort_by_key(|c| Reverse(c.items.iter().map(|i| i.bytes).sum::<u64>()));
     cats
 }
 
@@ -44,7 +60,7 @@ fn measure(path: &Path) -> (u64, Option<String>) {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) => {
-                error.get_or_insert(e.to_string());
+                error.get_or_insert(explain(&e));
                 return;
             }
         };
@@ -61,7 +77,7 @@ fn measure(path: &Path) -> (u64, Option<String>) {
         let rd = match std::fs::read_dir(path) {
             Ok(rd) => rd,
             Err(e) => {
-                error.get_or_insert(e.to_string());
+                error.get_or_insert(explain(&e));
                 return;
             }
         };
@@ -119,7 +135,7 @@ fn children(name: &'static str, root: &Path) -> Category {
     let mut items = Vec::new();
     let note = match std::fs::read_dir(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => format!("sin permiso o no se pudo leer: {e}"),
+        Err(e) => explain(&e),
         Ok(rd) => {
             let mut entries: Vec<_> = rd.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
@@ -149,7 +165,7 @@ fn firefox(home: &Path) -> Category {
     let mut items = Vec::new();
     let note = match std::fs::read_dir(&profiles) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => format!("sin permiso o no se pudo leer: {e}"),
+        Err(e) => explain(&e),
         Ok(rd) => {
             for entry in rd.flatten() {
                 let cache = entry.path().join("cache2");
@@ -176,7 +192,7 @@ fn push_item(items: &mut Vec<Item>, label: String, path: PathBuf) {
                 label,
                 path,
                 bytes: 0,
-                error: Some(e.to_string()),
+                error: Some(explain(&e)),
                 checked: false,
             });
             return;
@@ -217,6 +233,20 @@ pub fn fmt_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_sorts_by_size_and_leaves_trash_unchecked() {
+        let home = std::env::temp_dir().join(format!("cmm-scan-{}", std::process::id()));
+        for (path, size) in [("Library/Caches/a", 1), ("Library/Caches/b", 9), (".Trash/c", 50)] {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0u8; size]).unwrap();
+        }
+        let cats = scan(&home);
+        let items: Vec<_> = cats.iter().flat_map(|c| &c.items).map(|i| (i.label.as_str(), i.checked)).collect();
+        assert_eq!(items, [("c", false), ("b", true), ("a", true)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn dir_size_skips_symlinks() {

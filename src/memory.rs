@@ -12,6 +12,9 @@ pub struct MemApp {
 
 pub struct MemScan {
     pub apps: Vec<MemApp>,
+    pub total: u64,
+    /// Lo que usan apps y sistema sin comprimir: el resto del total.
+    pub used: u64,
     pub compressed: u64,
     pub cached: u64,
     pub free: u64,
@@ -23,6 +26,11 @@ pub fn scan(home: &Path) -> Result<MemScan, String> {
     let compressed = pages("Pages occupied by compressor")?;
     let cached = pages("File-backed pages")? + pages("Pages purgeable")?;
     let free = pages("Pages free")?;
+    let total: u64 = run("sysctl", &["-n", "hw.memsize"])?
+        .trim()
+        .parse()
+        .map_err(|_| "no se pudo leer la RAM total")?;
+    let used = total.saturating_sub(compressed + cached + free);
 
     let top = run("top", &["-l", "1", "-stats", "pid,mem,cmprs"])?;
     let usage: BTreeMap<u32, (u64, u64)> = top.lines().filter_map(parse_top_line).collect();
@@ -59,7 +67,7 @@ pub fn scan(home: &Path) -> Result<MemScan, String> {
         })
         .collect();
     apps.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    Ok(MemScan { apps, compressed, cached, free })
+    Ok(MemScan { apps, total, used, compressed, cached, free })
 }
 
 pub fn quit(app_name: &str) -> Result<(), String> {
