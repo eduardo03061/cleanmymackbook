@@ -18,6 +18,8 @@ pub struct MemScan {
     pub compressed: u64,
     pub cached: u64,
     pub free: u64,
+    /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 advertencia, 4 crítica.
+    pub pressure: u32,
 }
 
 pub fn scan(home: &Path) -> Result<MemScan, String> {
@@ -31,6 +33,10 @@ pub fn scan(home: &Path) -> Result<MemScan, String> {
         .parse()
         .map_err(|_| "no se pudo leer la RAM total")?;
     let used = total.saturating_sub(compressed + cached + free);
+    let pressure = run("sysctl", &["-n", "kern.memorystatus_vm_pressure_level"])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(1);
 
     let top = run("top", &["-l", "1", "-stats", "pid,mem,cmprs"])?;
     let usage: BTreeMap<u32, (u64, u64)> = top.lines().filter_map(parse_top_line).collect();
@@ -67,7 +73,7 @@ pub fn scan(home: &Path) -> Result<MemScan, String> {
         })
         .collect();
     apps.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    Ok(MemScan { apps, total, used, compressed, cached, free })
+    Ok(MemScan { apps, total, used, compressed, cached, free, pressure })
 }
 
 pub fn quit(app_name: &str) -> Result<(), String> {
@@ -89,6 +95,68 @@ pub fn purge() -> Result<(), String> {
 }
 
 const PURGE_SCRIPT: &str = "do shell script \"/usr/sbin/purge\" with prompt \"Limpiador quiere vaciar la caché de disco.\" with administrator privileges";
+
+/// (bundle id, nombre) de las apps de /Applications y ~/Applications en ejecución.
+pub fn running_apps(home: &Path) -> Vec<(String, String)> {
+    let Ok(ps) = run("ps", &["-axo", "pid=,command="]) else {
+        return Vec::new();
+    };
+    let mut bundles: Vec<PathBuf> = ps
+        .lines()
+        .filter_map(parse_ps_line)
+        .filter_map(|(_, cmd)| app_bundle(cmd))
+        .filter(|bundle| safe::is_user_app(home, bundle))
+        .collect();
+    bundles.sort();
+    bundles.dedup();
+    bundles
+        .iter()
+        .filter_map(|bundle| crate::apps::read_plist(&bundle.join("Contents/Info.plist")))
+        .collect()
+}
+
+/// Nombres de las apps en ejecución a las que pertenece alguna de estas carpetas.
+/// Una carpeta es de una app si se llama como su bundle id (o empieza por `id.`) o como su nombre.
+pub fn in_use<'a>(folders: impl IntoIterator<Item = &'a str>, running: &[(String, String)]) -> Vec<String> {
+    let folders: Vec<String> = folders.into_iter().map(str::to_lowercase).collect();
+    let mut names: Vec<String> = running
+        .iter()
+        .filter(|(id, name)| {
+            let (id, name) = (id.to_lowercase(), name.to_lowercase());
+            folders.iter().any(|f| {
+                (!id.is_empty() && (*f == id || f.starts_with(&format!("{id}."))))
+                    || (!name.is_empty() && *f == name)
+            })
+        })
+        .map(|(id, name)| if name.is_empty() { id.clone() } else { name.clone() })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// (total, libre) del volumen de arranque. En APFS el libre es el del contenedor.
+pub fn disk() -> Option<(u64, u64)> {
+    parse_df(&run("df", &["-k", "/"]).ok()?)
+}
+
+fn parse_df(df: &str) -> Option<(u64, u64)> {
+    let cols: Vec<&str> = df.lines().nth(1)?.split_whitespace().collect();
+    let kb = |i: usize| cols.get(i)?.parse::<u64>().ok().map(|n| n * 1024);
+    Some((kb(1)?, kb(3)?))
+}
+
+/// Selecciona el archivo en el Finder.
+pub fn reveal(path: &Path) {
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+}
+
+/// Abre Ajustes del Sistema en Privacidad y seguridad → Acceso total al disco.
+/// macOS no deja que una app pida este permiso con un diálogo: solo se activa ahí.
+pub fn open_full_disk_access() {
+    let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+    let _ = std::process::Command::new("open").arg(url).spawn();
+}
 
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new(cmd)
@@ -163,5 +231,21 @@ mod tests {
         let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      20.\n";
         assert_eq!(vm_bytes(vm, "Pages free"), Some(20 * 16384));
         assert_eq!(vm_bytes(vm, "Pages purgeable"), None);
+        let df = "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on\n/dev/disk3s1s1 1000 10 700 2% 1 2 0% /\n";
+        assert_eq!(parse_df(df), Some((1000 * 1024, 700 * 1024)));
+        assert_eq!(parse_df("Filesystem\n"), None);
+    }
+
+    #[test]
+    fn in_use_matches_id_prefix_and_name() {
+        let running = [
+            ("com.brave.Browser".to_string(), "Brave Browser".to_string()),
+            ("com.apple.dt.Xcode".to_string(), "Xcode".to_string()),
+            ("com.idle".to_string(), "Idle".to_string()),
+        ];
+        let folders = ["com.brave.Browser.helper", "Xcode", "com.idler", "Other"];
+        assert_eq!(in_use(folders, &running), ["Brave Browser", "Xcode"]);
+        assert!(in_use(["com.brave.browser"], &running) == ["Brave Browser"]);
+        assert!(in_use(["anything"], &[]).is_empty());
     }
 }

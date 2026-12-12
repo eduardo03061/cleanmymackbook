@@ -33,6 +33,15 @@ pub fn scan(home: &Path) -> Vec<Category> {
             "Xcode DerivedData",
             &home.join("Library/Developer/Xcode/DerivedData"),
         ),
+        // Se regeneran al conectar el dispositivo o abrir el simulador.
+        children(
+            "Xcode iOS DeviceSupport",
+            &home.join("Library/Developer/Xcode/iOS DeviceSupport"),
+        ),
+        children(
+            "Cachés del simulador",
+            &home.join("Library/Developer/CoreSimulator/Caches"),
+        ),
         children("Cargo registry", &home.join(".cargo/registry/cache")),
         children("Cargo git", &home.join(".cargo/git")),
         single("npm", &home.join(".npm/_cacache")),
@@ -41,10 +50,6 @@ pub fn scan(home: &Path) -> Vec<Category> {
     cats.retain(|c| !c.items.is_empty() || !c.note.is_empty());
     for cat in &mut cats {
         cat.items.sort_by_key(|i| Reverse(i.bytes));
-        for item in &mut cat.items {
-            // La papelera se borra de verdad: solo si el usuario la marca.
-            item.checked &= !safe::is_in_trash(home, &item.path);
-        }
     }
     cats.sort_by_key(|c| Reverse(c.items.iter().map(|i| i.bytes).sum::<u64>()));
     cats
@@ -205,13 +210,13 @@ fn push_item(items: &mut Vec<Item>, label: String, path: PathBuf) {
     if bytes == 0 && error.is_none() {
         return;
     }
-    let checked = error.is_none();
+    // Nada sale marcado: el usuario elige qué borrar.
     items.push(Item {
         label,
         path,
         bytes,
         error,
-        checked,
+        checked: false,
     });
 }
 
@@ -235,7 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_sorts_by_size_and_leaves_trash_unchecked() {
+    fn scan_sorts_by_size_and_leaves_everything_unchecked() {
         let home = std::env::temp_dir().join(format!("cmm-scan-{}", std::process::id()));
         for (path, size) in [("Library/Caches/a", 1), ("Library/Caches/b", 9), (".Trash/c", 50)] {
             let path = home.join(path);
@@ -244,7 +249,7 @@ mod tests {
         }
         let cats = scan(&home);
         let items: Vec<_> = cats.iter().flat_map(|c| &c.items).map(|i| (i.label.as_str(), i.checked)).collect();
-        assert_eq!(items, [("c", false), ("b", true), ("a", true)]);
+        assert_eq!(items, [("c", false), ("b", false), ("a", false)]);
         let _ = std::fs::remove_dir_all(&home);
     }
 

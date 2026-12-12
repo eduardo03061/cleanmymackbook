@@ -197,7 +197,7 @@ fn load_app(home: &Path, path: PathBuf) -> AppEntry {
     }
 }
 
-fn read_plist(path: &Path) -> Option<(String, String)> {
+pub fn read_plist(path: &Path) -> Option<(String, String)> {
     let value = plist::Value::from_file(path).ok()?;
     let dict = value.as_dictionary()?;
     let id = dict

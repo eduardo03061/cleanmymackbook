@@ -16,6 +16,8 @@ pub fn junk_roots(home: &Path) -> Vec<PathBuf> {
         home.join("Library/Logs"),
         home.join(".Trash"),
         home.join("Library/Developer/Xcode/DerivedData"),
+        home.join("Library/Developer/Xcode/iOS DeviceSupport"),
+        home.join("Library/Developer/CoreSimulator/Caches"),
         home.join(".cargo/registry/cache"),
         home.join(".cargo/git"),
     ]
@@ -95,6 +97,8 @@ mod tests {
             &home.join("Library/Caches/../Secrets")
         ));
         assert!(is_junk_item(home, &home.join(".npm/_cacache")));
+        assert!(is_junk_item(home, &home.join("Library/Developer/Xcode/iOS DeviceSupport/17.5 (21F79)")));
+        assert!(!is_junk_item(home, &home.join("Library/Developer/Xcode/Archives/2026-01-01")));
         assert!(is_junk_item(
             home,
             &home.join("Library/Application Support/Firefox/Profiles/abc.default/cache2")
