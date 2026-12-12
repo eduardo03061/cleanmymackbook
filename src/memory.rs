@@ -8,6 +8,8 @@ pub struct MemApp {
     /// Igual que "Memoria" en Monitor de Actividad: ya incluye la comprimida.
     pub bytes: u64,
     pub compressed: u64,
+    /// %CPU como en Monitor de Actividad: 100 es un núcleo entero.
+    pub cpu: f32,
 }
 
 pub struct MemScan {
@@ -20,9 +22,66 @@ pub struct MemScan {
     pub free: u64,
     /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 advertencia, 4 crítica.
     pub pressure: u32,
+    /// Uso de CPU de todo el Mac, de 0 a 100.
+    pub cpu: f32,
 }
 
+const TOP_STATS: [&str; 2] = ["-stats", "pid,cpu,mem,cmprs"];
+
+/// Una lectura suelta. La primera muestra de top no trae CPU (la calcula entre dos), por eso son dos.
 pub fn scan(home: &Path) -> Result<MemScan, String> {
+    let top = run("top", &["-l", "2", "-s", "1", TOP_STATS[0], TOP_STATS[1]])?;
+    let last = top.rfind("Processes:").map_or(top.as_str(), |i| &top[i..]);
+    build(home, last)
+}
+
+/// Un `top` que sigue abierto y manda una lectura cada 2 s. Al soltarlo se cierra.
+/// Mantenerlo vivo cuesta unas 6 veces menos CPU que lanzar `top` en cada lectura.
+pub struct Live {
+    child: std::process::Child,
+    pub rx: std::sync::mpsc::Receiver<Result<MemScan, String>>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn live(home: &Path) -> Result<Live, String> {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new("top")
+        .args(["-l", "0", "-s", "2", TOP_STATS[0], TOP_STATS[1]])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("top: {e}"))?;
+    let out = child.stdout.take().ok_or("top sin salida")?;
+    // Capacidad 1: si la app no lee (ventana oculta), top se queda esperando en vez de acumular.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let home = home.to_path_buf();
+    std::thread::spawn(move || {
+        let mut sample = String::new();
+        let mut seen = 0;
+        for line in std::io::BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            // Una muestra termina cuando empieza la siguiente; la primera no trae CPU.
+            if line.starts_with("Processes:") && !sample.is_empty() {
+                seen += 1;
+                if seen > 1 && tx.send(build(&home, &sample)).is_err() {
+                    break;
+                }
+                sample.clear();
+            }
+            sample.push_str(&line);
+            sample.push('\n');
+        }
+    });
+    Ok(Live { child, rx })
+}
+
+fn build(home: &Path, top: &str) -> Result<MemScan, String> {
     let vm = run("vm_stat", &[])?;
     let pages = |key| vm_bytes(&vm, key).ok_or("no se pudo leer vm_stat");
     let compressed = pages("Pages occupied by compressor")?;
@@ -38,11 +97,11 @@ pub fn scan(home: &Path) -> Result<MemScan, String> {
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(1);
 
-    let top = run("top", &["-l", "1", "-stats", "pid,mem,cmprs"])?;
-    let usage: BTreeMap<u32, (u64, u64)> = top.lines().filter_map(parse_top_line).collect();
+    let usage: BTreeMap<u32, (f32, u64, u64)> = top.lines().filter_map(parse_top_line).collect();
+    let cpu = top_cpu(top).unwrap_or(0.0);
 
     let ps = run("ps", &["-axo", "pid=,command="])?;
-    let mut totals: BTreeMap<PathBuf, (u64, u64)> = BTreeMap::new();
+    let mut totals: BTreeMap<PathBuf, (u64, u64, f32)> = BTreeMap::new();
     for line in ps.lines() {
         let Some((pid, cmd)) = parse_ps_line(line) else {
             continue;
@@ -53,27 +112,28 @@ pub fn scan(home: &Path) -> Result<MemScan, String> {
         if !safe::is_user_app(home, &bundle) {
             continue;
         }
-        let Some((bytes, compressed)) = usage.get(&pid) else {
+        let Some(&(cpu, bytes, compressed)) = usage.get(&pid) else {
             continue;
         };
         let total = totals.entry(bundle).or_default();
         total.0 += bytes;
         total.1 += compressed;
+        total.2 += cpu;
     }
     let mut apps: Vec<_> = totals
         .into_iter()
-        .map(|(app_path, (bytes, compressed))| {
+        .map(|(app_path, (bytes, compressed, cpu))| {
             let name = app_path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("app")
                 .trim_end_matches(".app")
                 .to_string();
-            MemApp { name, bytes, compressed }
+            MemApp { name, bytes, compressed, cpu }
         })
         .collect();
     apps.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    Ok(MemScan { apps, total, used, compressed, cached, free, pressure })
+    Ok(MemScan { apps, total, used, compressed, cached, free, pressure, cpu })
 }
 
 pub fn quit(app_name: &str) -> Result<(), String> {
@@ -213,10 +273,19 @@ fn vm_bytes(vm: &str, key: &str) -> Option<u64> {
     Some(pages * page)
 }
 
-fn parse_top_line(line: &str) -> Option<(u32, (u64, u64))> {
+/// `pid %cpu mem cmprs`, la fila de un proceso.
+fn parse_top_line(line: &str) -> Option<(u32, (f32, u64, u64))> {
     let mut cols = line.split_whitespace();
     let pid = cols.next()?.parse().ok()?;
-    Some((pid, (top_bytes(cols.next()?)?, top_bytes(cols.next()?)?)))
+    let cpu = cols.next()?.replace(',', ".").parse().ok()?;
+    Some((pid, (cpu, top_bytes(cols.next()?)?, top_bytes(cols.next()?)?)))
+}
+
+/// "CPU usage: 5.2% user, 9.49% sys, 85.47% idle" → 14.53.
+fn top_cpu(top: &str) -> Option<f32> {
+    let line = top.lines().find_map(|l| l.strip_prefix("CPU usage:"))?;
+    let idle = line.split(',').find(|p| p.contains("idle"))?.trim().split('%').next()?;
+    Some((100.0 - idle.replace(',', ".").parse::<f32>().ok()?).clamp(0.0, 100.0))
 }
 
 /// `top` escribe "2984M", a veces con + o - al final si cambió.
@@ -272,9 +341,13 @@ mod tests {
 
     #[test]
     fn parses_top_and_vm_stat() {
-        assert_eq!(parse_top_line("960    618M+ 16K  "), Some((960, (618 << 20, 16 << 10))));
-        assert_eq!(parse_top_line("7 0B 0B"), Some((7, (0, 0))));
-        assert_eq!(parse_top_line("PID    MEM   CMPRS"), None);
+        assert_eq!(parse_top_line("960    34.1 618M+ 16K  "), Some((960, (34.1, 618 << 20, 16 << 10))));
+        assert_eq!(parse_top_line("7 0,5 0B 0B"), Some((7, (0.5, 0, 0))));
+        assert_eq!(parse_top_line("PID    %CPU MEM   CMPRS"), None);
+        assert_eq!(parse_top_line("Processes: 794 total, 2 running"), None);
+        let top = "Load Avg: 3.08, 2.89\nCPU usage: 5.2% user, 9.49% sys, 85.47% idle \n";
+        assert!((top_cpu(top).unwrap() - 14.53).abs() < 0.01);
+        assert_eq!(top_cpu("PID %CPU\n"), None);
         assert_eq!(parse_top_line("2026/12/08 17:40:00"), None);
         let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      20.\n";
         assert_eq!(vm_bytes(vm, "Pages free"), Some(20 * 16384));

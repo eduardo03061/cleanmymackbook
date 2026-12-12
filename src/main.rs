@@ -1,4 +1,5 @@
 mod apps;
+mod battery;
 mod junk;
 mod large;
 mod memory;
@@ -111,6 +112,10 @@ struct CleanerApp {
     startup: Vec<Category>,
     apps: Vec<AppEntry>,
     mem: Option<memory::MemScan>,
+    /// Lectura continua de Memoria y CPU mientras esa pestaña está abierta; `Err` si no arrancó.
+    live: Option<Result<memory::Live, String>>,
+    battery: Option<battery::Battery>,
+    battery_ready: bool,
     junk_ready: bool,
     large_ready: bool,
     startup_ready: bool,
@@ -118,6 +123,8 @@ struct CleanerApp {
     /// (total, libre) del disco de arranque.
     disk: Option<(u64, u64)>,
     query: String,
+    /// Memoria: ordenar apps por CPU en vez de RAM.
+    by_cpu: bool,
     busy: bool,
     rx: Option<Receiver<Msg>>,
     confirm: Option<Confirm>,
@@ -133,6 +140,7 @@ enum Tab {
     Startup,
     Apps,
     Memory,
+    Battery,
 }
 
 enum Msg {
@@ -141,6 +149,7 @@ enum Msg {
     Startup(Vec<Category>),
     Apps(Vec<AppEntry>),
     Mem(Result<memory::MemScan, String>),
+    Battery(Option<battery::Battery>),
     /// Resultado de borrar y la lista ya actualizada.
     Done(String, Box<Msg>),
 }
@@ -176,12 +185,16 @@ impl CleanerApp {
             startup: Vec::new(),
             apps: Vec::new(),
             mem: None,
+            live: None,
+            battery: None,
+            battery_ready: false,
             junk_ready: false,
             large_ready: false,
             startup_ready: false,
             apps_ready: false,
             disk: memory::disk(),
             query: String::new(),
+            by_cpu: false,
             busy: false,
             rx: None,
             confirm: None,
@@ -256,6 +269,14 @@ impl CleanerApp {
                 self.mem = Some(scan);
             }
             Msg::Mem(Err(e)) => self.status = e,
+            Msg::Battery(battery) => {
+                self.status = match &battery {
+                    Some(b) => format!("Batería: salud {}, {}.", b.health.to_lowercase(), plural(b.cycles as usize, "ciclo")),
+                    None => "No se encontró batería.".into(),
+                };
+                self.battery = battery;
+                self.battery_ready = true;
+            }
             Msg::Done(status, fresh) => {
                 self.apply(*fresh);
                 self.disk = memory::disk();
@@ -271,6 +292,7 @@ impl CleanerApp {
             Tab::Startup => self.startup_ready,
             Tab::Apps => self.apps_ready,
             Tab::Memory => self.mem.is_some(),
+            Tab::Battery => self.battery_ready,
         }
     }
 
@@ -283,6 +305,7 @@ impl CleanerApp {
             Tab::Startup => self.spawn(move || Msg::Startup(startup::scan(&home))),
             Tab::Apps => self.spawn(move || Msg::Apps(apps::scan(&home))),
             Tab::Memory => self.spawn(move || Msg::Mem(memory::scan(&home))),
+            Tab::Battery => self.spawn(|| Msg::Battery(battery::scan())),
         }
     }
 
@@ -299,7 +322,7 @@ impl CleanerApp {
                     b + a.bytes + left.map(|l| l.bytes).sum::<u64>(),
                 )
             }),
-            Tab::Memory => (0, 0),
+            Tab::Memory | Tab::Battery => (0, 0),
         }
     }
 
@@ -389,7 +412,7 @@ impl CleanerApp {
                     job: Job::Uninstall(items),
                 });
             }
-            Tab::Memory => {}
+            Tab::Memory | Tab::Battery => {}
         }
     }
 
@@ -481,7 +504,11 @@ impl CleanerApp {
             (Tab::Large, "📁", "Archivos grandes", self.large_ready.then(|| fmt_bytes(large_total))),
             (Tab::Startup, "🚀", "Inicio", self.startup_ready.then(|| plural(tally_junk(&self.startup).0, "elemento"))),
             (Tab::Apps, "📦", "Apps", self.apps_ready.then(|| plural(self.apps.len(), "app"))),
-            (Tab::Memory, "⚡", "Memoria", self.mem.as_ref().map(|m| format!("Presión {}", pressure_name(m.pressure)))),
+            (Tab::Memory, "⚡", "Memoria y CPU", self.mem.as_ref().map(|m| format!("Presión {} · CPU {:.0}%", pressure_name(m.pressure), m.cpu))),
+            (Tab::Battery, "🔋", "Batería", self.battery.as_ref().map(|b| match b.max_capacity {
+                Some(max) => format!("Salud {} · {max}%", b.health.to_lowercase()),
+                None => format!("Salud {}", b.health.to_lowercase()),
+            })),
         ];
         for (tab, icon, name, sub) in tabs {
             if nav_item(ui, self.tab == tab, icon, name, sub.as_deref()).clicked() {
@@ -513,7 +540,8 @@ impl CleanerApp {
             Tab::Large => ("Archivos grandes", "Lo pesado o sin abrir en Descargas, Escritorio, Documentos y Películas."),
             Tab::Startup => ("Inicio", "Agentes que se lanzan solos al iniciar sesión o arrancar el Mac."),
             Tab::Apps => ("Apps", "Desinstala apps junto con lo que dejan en ~/Library."),
-            Tab::Memory => ("Memoria", "Qué ocupa la RAM y qué apps conviene cerrar."),
+            Tab::Memory => ("Memoria y CPU", "Qué ocupa la RAM y la CPU, y qué apps conviene cerrar."),
+            Tab::Battery => ("Batería", "Cuánto ha envejecido y si conviene cambiarla."),
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -535,6 +563,16 @@ impl CleanerApp {
                             let home = self.home.clone();
                             self.spawn(move || Msg::Mem(memory::purge().and_then(|()| memory::scan(&home))));
                         }
+                        match &self.live {
+                            Some(Ok(_)) => {
+                                ui.colored_label(GREEN, "● En vivo")
+                                    .on_hover_text("Se actualiza cada 2 segundos mientras esta sección está abierta.");
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().warn_fg_color, "Sin lectura en vivo").on_hover_text(e.as_str());
+                            }
+                            None => {}
+                        }
                     }
                     Tab::Apps => {
                         ui.add(
@@ -549,7 +587,7 @@ impl CleanerApp {
                             startup::open_login_items();
                         }
                     }
-                    Tab::Junk | Tab::Large => {}
+                    Tab::Junk | Tab::Large | Tab::Battery => {}
                 }
             });
         });
@@ -561,7 +599,7 @@ impl CleanerApp {
             egui::vec2(ui.available_width(), 34.0),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                if self.tab != Tab::Memory {
+                if !matches!(self.tab, Tab::Memory | Tab::Battery) {
                     let (count, bytes) = self.selection();
                     let text = if count == 0 || bytes == 0 {
                         "Mover a la papelera".to_string()
@@ -601,6 +639,22 @@ impl CleanerApp {
 impl eframe::App for CleanerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        if self.tab != Tab::Memory {
+            self.live = None;
+        } else {
+            let live = self.live.get_or_insert_with(|| memory::live(&self.home));
+            if let Ok(live) = live {
+                while let Ok(fresh) = live.rx.try_recv() {
+                    // Mientras otra tarea trabaja (purge, cerrar app) manda su propio resultado.
+                    if let Ok(scan) = fresh
+                        && !self.busy
+                    {
+                        self.mem = Some(scan);
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
         if self.busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -634,7 +688,8 @@ impl eframe::App for CleanerApp {
                     Tab::Large => large_ui(ui, &mut self.large, self.large_ready),
                     Tab::Startup => startup_ui(ui, &mut self.startup, self.startup_ready),
                     Tab::Apps => apps_ui(ui, &mut self.apps, self.apps_ready, &self.query, &self.home),
-                    Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm),
+                    Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm, &mut self.by_cpu),
+                    Tab::Battery => battery_ui(ui, &self.battery, self.battery_ready),
                 }
             });
 
@@ -1004,8 +1059,8 @@ fn pressure_name(level: u32) -> &'static str {
     }
 }
 
-fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm: &mut Option<Confirm>) {
-    let Some(memory::MemScan { apps, total, used, compressed, cached, free, pressure }) = scan else {
+fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm: &mut Option<Confirm>, by_cpu: &mut bool) {
+    let Some(memory::MemScan { apps, total, used, compressed, cached, free, pressure, cpu }) = scan else {
         empty_state(ui, true, "Leyendo memoria…", "Memoria comprimida, caché y las apps que más ocupan.");
         return;
     };
@@ -1053,16 +1108,31 @@ fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm
     ui.add_space(6.0);
     ui.weak("La memoria comprimida solo se libera cerrando apps. La caché la reutiliza macOS sola.");
     ui.add_space(18.0);
-    ui.label(RichText::new("Apps en ejecución").size(15.0).strong());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Apps en ejecución").size(15.0).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.selectable_value(by_cpu, true, "CPU");
+            ui.selectable_value(by_cpu, false, "Memoria");
+            ui.weak("Ordenar por");
+            ui.add_space(12.0);
+            ui.weak(format!("CPU del Mac: {cpu:.0}%"))
+                .on_hover_text("Uso de todos los núcleos en los últimos 2 segundos, como en Monitor de Actividad.");
+        });
+    });
     ui.add_space(6.0);
     if apps.is_empty() {
         ui.weak("Ninguna app de usuario en ejecución.");
         return;
     }
+    let mut apps: Vec<_> = apps.iter().collect();
+    if *by_cpu {
+        apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    }
     let max = apps.iter().map(|a| a.bytes).max().unwrap_or(1).max(1);
+    let max_cpu = apps.iter().map(|a| a.cpu).fold(1.0, f32::max);
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         card(ui, |ui| {
-            for (n, app) in apps.iter().enumerate() {
+            for (n, app) in apps.into_iter().enumerate() {
                 if n > 0 {
                     divider(ui);
                 }
@@ -1074,8 +1144,18 @@ fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm
                             *confirm = Some(Confirm::Quit { name: app.name.clone() });
                         }
                         ui.add_space(6.0);
-                        ui.label(size_text(app.bytes).strong());
-                        bar(ui, 90.0, 6.0, &[(app.bytes as f32 / max as f32, ACCENT)]);
+                        let ram = size_text(app.bytes);
+                        let cpu = RichText::new(format!("{:.0}% CPU", app.cpu));
+                        // La métrica por la que se ordena va en negrita, junto a su barra.
+                        if *by_cpu {
+                            ui.weak(ram);
+                            ui.label(cpu.strong());
+                            bar(ui, 90.0, 6.0, &[(app.cpu / max_cpu, ORANGE)]);
+                        } else {
+                            ui.weak(cpu);
+                            ui.label(ram.strong());
+                            bar(ui, 90.0, 6.0, &[(app.bytes as f32 / max as f32, ACCENT)]);
+                        }
                     },
                     |ui| {
                         ui.label(&app.name);
@@ -1086,6 +1166,70 @@ fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm
                 );
             }
         });
+    });
+}
+
+fn battery_ui(ui: &mut egui::Ui, battery: &Option<battery::Battery>, ready: bool) {
+    if !ready {
+        empty_state(ui, true, "Leyendo batería…", "Capacidad, ciclos y estado, como en Ajustes del Sistema.");
+        return;
+    }
+    let Some(b) = battery else {
+        empty_state(ui, false, "Sin batería", "Este Mac no tiene batería o macOS no dio sus datos.");
+        return;
+    };
+    // Apple considera la batería gastada por debajo del 80 % de su capacidad original.
+    let worn = b.max_capacity.is_some_and(|m| m < 80);
+    let color = if !b.healthy { RED } else if worn { ORANGE } else { GREEN };
+    ui.horizontal(|ui| {
+        match b.max_capacity {
+            Some(max) => stat(ui, &format!("{max}%"), "de su capacidad original"),
+            None => stat(ui, &format!("{}", b.cycles), "ciclos de carga"),
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::new()
+                .fill(color.gamma_multiply(0.18))
+                .corner_radius(20)
+                .inner_margin(egui::Margin::symmetric(12, 5))
+                .show(ui, |ui| {
+                    ui.colored_label(color, RichText::new(format!("● Salud {}", b.health.to_lowercase())).strong());
+                });
+        });
+    });
+    if let Some(max) = b.max_capacity {
+        ui.add_space(6.0);
+        let width = ui.available_width();
+        bar(ui, width, 12.0, &[(max as f32 / 100.0, color)]);
+    }
+    ui.add_space(18.0);
+    let state = match (b.charging, b.plugged) {
+        (true, _) => "Cargando",
+        (false, true) => "Conectada, sin cargar",
+        (false, false) => "Con batería",
+    };
+    let cycles = match b.cycle_limit {
+        Some(limit) => format!("{} de {limit}", b.cycles),
+        None => b.cycles.to_string(),
+    };
+    let rows = [
+        ("Carga", format!("{}%", b.charge)),
+        ("Estado", state.to_string()),
+        ("Ciclos", cycles),
+        ("Salud", b.health.clone()),
+    ];
+    card(ui, |ui| {
+        for (n, (name, value)) in rows.into_iter().enumerate() {
+            if n > 0 {
+                divider(ui);
+            }
+            row(ui, |ui| { ui.label(RichText::new(value).strong()); }, |ui| { ui.weak(name); });
+        }
+    });
+    ui.add_space(10.0);
+    ui.weak(if !b.healthy || worn {
+        "macOS recomienda revisarla: dura menos que nueva. Un servicio técnico de Apple puede cambiarla."
+    } else {
+        "La capacidad baja con los ciclos. Por debajo del 80 % conviene cambiarla."
     });
 }
 

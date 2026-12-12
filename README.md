@@ -18,7 +18,7 @@ Para darle Acceso total al disco a la app (y no a tu terminal), ábrela como `.a
 
 Arma `target/release/Limpiador.app`, la firma localmente y la abre.
 
-Cinco secciones en la barra lateral. Cada una se analiza sola la primera vez que la abres; **Volver a analizar** (⌘R) refresca. Abajo a la izquierda, el espacio libre del disco. El botón azul del pie muestra cuánto vas a mover; clic derecho en cualquier fila para verla en el Finder.
+Seis secciones en la barra lateral. Cada una se analiza sola la primera vez que la abres; **Volver a analizar** (⌘R) refresca. Abajo a la izquierda, el espacio libre del disco. El botón azul del pie muestra cuánto vas a mover; clic derecho en cualquier fila para verla en el Finder.
 
 **Basura.** Hijos de estas carpetas, de mayor a menor:
 
@@ -52,11 +52,13 @@ Al moverlos a la papelera dejan de arrancar desde tu próximo inicio de sesión.
 
 **Apps.** Con buscador por nombre o bundle id. Bundles en `/Applications` y `~/Applications`, también un nivel más adentro (Utilidades). Al marcar una, lista restos cuyo nombre coincide con el bundle id o con `CFBundleName`: Application Support, Caches, Preferences, Containers, Logs, Saved Application State, HTTPStorages, WebKit y LaunchAgents de ese id. Desmarca lo que quieras conservar.
 
-**Memoria.** Total, usada, comprimida, en caché y libre en una barra, más la presión de memoria de macOS (normal, alta, crítica), como el Monitor de Actividad. **Cerrar** hace un `quit` normal: la app puede preguntar si guardar. **Liberar caché de RAM** ejecuta `purge`, que necesita root: la primera vez pide tu contraseña y deja en `/etc/sudoers.d/limpiador` una regla que permite solo `/usr/sbin/purge` sin contraseña (validada con `visudo`). Las siguientes veces ya no pregunta. Para quitar ese permiso:
+**Memoria y CPU.** Total, usada, comprimida, en caché y libre en una barra, más la presión de memoria de macOS (normal, alta, crítica), como el Monitor de Actividad. Cada app en ejecución muestra su RAM y su %CPU (100 % es un núcleo entero), y la lista se ordena por cualquiera de los dos. Arriba de la lista, el uso de CPU de todo el Mac. Mientras la sección está abierta se actualiza sola cada 2 segundos (● En vivo) con un único `top` que se queda abierto y se cierra al salir de la pestaña. **Cerrar** hace un `quit` normal: la app puede preguntar si guardar. **Liberar caché de RAM** ejecuta `purge`, que necesita root: la primera vez pide tu contraseña y deja en `/etc/sudoers.d/limpiador` una regla que permite solo `/usr/sbin/purge` sin contraseña (validada con `visudo`). Las siguientes veces ya no pregunta. Para quitar ese permiso:
 
 ```sh
 sudo rm /etc/sudoers.d/limpiador
 ```
+
+**Batería.** Capacidad máxima frente a cuando era nueva, salud, ciclos (de los que soporta, si macOS lo dice), carga y si está enchufada. Los datos salen de `system_profiler`, igual que en Ajustes del Sistema. En un Mac de escritorio dice que no hay batería.
 
 Lo que no está en la papelera se mueve con el Finder y se puede recuperar. Lo que ya está en `~/.Trash` se borra de verdad y sale desmarcado. No se siguen symlinks, no se toca `/System` y no se desinstala esta app si está en ejecución.
 
