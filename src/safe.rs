@@ -23,6 +23,16 @@ pub fn junk_roots(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Carpetas del usuario donde se buscan archivos grandes.
+pub fn large_roots(home: &Path) -> Vec<PathBuf> {
+    ["Downloads", "Desktop", "Documents", "Movies"].iter().map(|d| home.join(d)).collect()
+}
+
+/// Algo dentro de una de `large_roots`, nunca la raíz misma.
+pub fn is_large_file(home: &Path, path: &Path) -> bool {
+    path_ok(path) && large_roots(home).iter().any(|root| path != root && path.starts_with(root))
+}
+
 /// Hijo directo de una raíz de basura, `~/.npm/_cacache`, o `…/Firefox/Profiles/<perfil>/cache2`.
 pub fn is_junk_item(home: &Path, path: &Path) -> bool {
     if !path_ok(path) {
@@ -107,5 +117,15 @@ mod tests {
             home,
             &home.join("Library/Application Support/Firefox/Profiles/abc.default")
         ));
+    }
+
+    #[test]
+    fn large_file_stays_inside_user_folders() {
+        let home = Path::new("/Users/test");
+        assert!(is_large_file(home, &home.join("Downloads/a.dmg")));
+        assert!(is_large_file(home, &home.join("Documents/x/y.mov")));
+        assert!(!is_large_file(home, &home.join("Documents")));
+        assert!(!is_large_file(home, &home.join("Library/Caches/a")));
+        assert!(!is_large_file(home, &home.join("Documents/../Library/a")));
     }
 }

@@ -6,7 +6,7 @@ use crate::safe;
 pub const NO_ACCESS: &str = "Falta Acceso total al disco";
 
 /// EPERM es la privacidad de macOS; EACCES (permisos normales) no se arregla con ese ajuste.
-fn explain(e: &std::io::Error) -> String {
+pub fn explain(e: &std::io::Error) -> String {
     if e.raw_os_error() == Some(1) { NO_ACCESS.into() } else { e.to_string() }
 }
 
@@ -96,10 +96,11 @@ fn measure(path: &Path) -> (u64, Option<String>) {
     (total, error)
 }
 
-pub fn trash_paths(home: &Path, paths: &[PathBuf]) -> Vec<String> {
+/// `allowed` es la lista blanca de la pestaña que pide borrar.
+pub fn trash_paths(home: &Path, paths: &[PathBuf], allowed: fn(&Path, &Path) -> bool) -> Vec<String> {
     let mut errors = Vec::new();
     for path in paths {
-        if !safe::is_junk_item(home, path) {
+        if !allowed(home, path) {
             errors.push(format!("ruta no permitida: {}", path.display()));
             continue;
         }

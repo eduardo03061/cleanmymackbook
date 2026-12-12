@@ -18,7 +18,7 @@ Para darle Acceso total al disco a la app (y no a tu terminal), ábrela como `.a
 
 Arma `target/release/Limpiador.app`, la firma localmente y la abre.
 
-Tres secciones en la barra lateral. Cada una se analiza sola la primera vez que la abres; **Volver a analizar** (⌘R) refresca. Abajo a la izquierda, el espacio libre del disco. El botón azul del pie muestra cuánto vas a mover; clic derecho en cualquier fila para verla en el Finder.
+Cuatro secciones en la barra lateral. Cada una se analiza sola la primera vez que la abres; **Volver a analizar** (⌘R) refresca. Abajo a la izquierda, el espacio libre del disco. El botón azul del pie muestra cuánto vas a mover; clic derecho en cualquier fila para verla en el Finder.
 
 **Basura.** Hijos de estas carpetas, de mayor a menor:
 
@@ -33,6 +33,14 @@ Tres secciones en la barra lateral. Cada una se analiza sola la primera vez que 
 - `~/Library/Application Support/Firefox/Profiles/<perfil>/cache2`
 
 Nada sale marcado: eliges tú. Categorías plegables con su total. Si alguna app dueña de lo marcado está abierta, la confirmación lo avisa para que la cierres antes. **Vaciar papelera** borra de una vez lo que ya está en `~/.Trash`.
+
+**Archivos grandes.** Busca en `~/Downloads`, `~/Desktop`, `~/Documents` y `~/Movies`, cada archivo en una sola categoría:
+
+- Instaladores en Descargas (`.dmg`, `.pkg`, `.iso`, `.xip`)
+- Sin abrir hace 6 meses, de más de 100 MB
+- Más de 500 MB
+
+Cuenta el espacio real en disco, así que los archivos de iCloud sin descargar no aparecen. No entra en carpetas ocultas ni en paquetes (cualquier carpeta con punto en el nombre, como `.photoslibrary`), para no romperlos por dentro. Son tus archivos: nada sale marcado.
 
 **Apps.** Con buscador por nombre o bundle id. Bundles en `/Applications` y `~/Applications`, también un nivel más adentro (Utilidades). Al marcar una, lista restos cuyo nombre coincide con el bundle id o con `CFBundleName`: Application Support, Caches, Preferences, Containers, Logs, Saved Application State, HTTPStorages, WebKit y LaunchAgents de ese id. Desmarca lo que quieras conservar.
 

@@ -1,5 +1,6 @@
 mod apps;
 mod junk;
+mod large;
 mod memory;
 mod safe;
 
@@ -105,9 +106,11 @@ struct CleanerApp {
     home: std::path::PathBuf,
     tab: Tab,
     junk: Vec<Category>,
+    large: Vec<Category>,
     apps: Vec<AppEntry>,
     mem: Option<memory::MemScan>,
     junk_ready: bool,
+    large_ready: bool,
     apps_ready: bool,
     /// (total, libre) del disco de arranque.
     disk: Option<(u64, u64)>,
@@ -123,12 +126,14 @@ struct CleanerApp {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Junk,
+    Large,
     Apps,
     Memory,
 }
 
 enum Msg {
     Junk(Vec<Category>),
+    Large(Vec<Category>),
     Apps(Vec<AppEntry>),
     Mem(Result<memory::MemScan, String>),
     /// Resultado de borrar y la lista ya actualizada.
@@ -150,6 +155,7 @@ enum Confirm {
 
 enum Job {
     Junk(Vec<std::path::PathBuf>),
+    Large(Vec<std::path::PathBuf>),
     Uninstall(Vec<Uninstall>),
 }
 
@@ -160,9 +166,11 @@ impl CleanerApp {
             home: safe::home_dir(),
             tab: Tab::Junk,
             junk: Vec::new(),
+            large: Vec::new(),
             apps: Vec::new(),
             mem: None,
             junk_ready: false,
+            large_ready: false,
             apps_ready: false,
             disk: memory::disk(),
             query: String::new(),
@@ -217,6 +225,12 @@ impl CleanerApp {
                 self.junk_ready = true;
                 self.status = format!("Basura: {}, {}.", plural(n, "elemento"), fmt_bytes(bytes));
             }
+            Msg::Large(cats) => {
+                let (n, bytes) = tally_junk(&cats);
+                self.large = cats;
+                self.large_ready = true;
+                self.status = format!("{}, {}.", plural(n, "archivo grande"), fmt_bytes(bytes));
+            }
             Msg::Apps(apps) => {
                 let n = apps.len();
                 self.apps = apps;
@@ -239,6 +253,7 @@ impl CleanerApp {
     fn ready(&self, tab: Tab) -> bool {
         match tab {
             Tab::Junk => self.junk_ready,
+            Tab::Large => self.large_ready,
             Tab::Apps => self.apps_ready,
             Tab::Memory => self.mem.is_some(),
         }
@@ -249,6 +264,7 @@ impl CleanerApp {
         self.disk = memory::disk();
         match self.tab {
             Tab::Junk => self.spawn(move || Msg::Junk(junk::scan(&home))),
+            Tab::Large => self.spawn(move || Msg::Large(large::scan(&home))),
             Tab::Apps => self.spawn(move || Msg::Apps(apps::scan(&home))),
             Tab::Memory => self.spawn(move || Msg::Mem(memory::scan(&home))),
         }
@@ -257,12 +273,8 @@ impl CleanerApp {
     /// (elementos, bytes) marcados en la pestaña actual.
     fn selection(&self) -> (usize, u64) {
         match self.tab {
-            Tab::Junk => self
-                .junk
-                .iter()
-                .flat_map(|c| &c.items)
-                .filter(|i| i.checked)
-                .fold((0, 0), |(n, b), i| (n + 1, b + i.bytes)),
+            Tab::Junk => tally_junk_checked(&self.junk),
+            Tab::Large => tally_junk_checked(&self.large),
             Tab::Apps => self.apps.iter().filter(|a| a.checked).fold((0, 0), |(n, b), a| {
                 let left = a.leftovers.iter().filter(|l| l.checked);
                 (
@@ -321,6 +333,16 @@ impl CleanerApp {
                     wiped,
                     open,
                     job: Job::Junk(paths),
+                });
+            }
+            Tab::Large => {
+                let paths = self.large.iter().flat_map(|c| &c.items).filter(|i| i.checked).map(|i| i.path.clone()).collect();
+                self.confirm = Some(Confirm::Trash {
+                    count,
+                    bytes,
+                    wiped: 0,
+                    open: Vec::new(),
+                    job: Job::Large(paths),
                 });
             }
             Tab::Apps => {
@@ -384,8 +406,13 @@ impl CleanerApp {
                     let (moved, errors, fresh) = match job {
                         Job::Junk(paths) => (
                             paths.iter().any(|path| !safe::is_in_trash(&home, path)),
-                            junk::trash_paths(&home, &paths),
+                            junk::trash_paths(&home, &paths, safe::is_junk_item),
                             Msg::Junk(junk::scan(&home)),
+                        ),
+                        Job::Large(paths) => (
+                            true,
+                            junk::trash_paths(&home, &paths, safe::is_large_file),
+                            Msg::Large(large::scan(&home)),
                         ),
                         Job::Uninstall(items) => (
                             true,
@@ -430,8 +457,10 @@ impl CleanerApp {
         ui.add_space(18.0);
 
         let junk_total: u64 = self.junk.iter().flat_map(|c| &c.items).map(|i| i.bytes).sum();
+        let large_total = tally_junk(&self.large).1;
         let tabs = [
             (Tab::Junk, "🗑", "Basura", self.junk_ready.then(|| format!("{} recuperables", fmt_bytes(junk_total)))),
+            (Tab::Large, "📁", "Archivos grandes", self.large_ready.then(|| fmt_bytes(large_total))),
             (Tab::Apps, "📦", "Apps", self.apps_ready.then(|| plural(self.apps.len(), "app"))),
             (Tab::Memory, "⚡", "Memoria", self.mem.as_ref().map(|m| format!("Presión {}", pressure_name(m.pressure)))),
         ];
@@ -462,6 +491,7 @@ impl CleanerApp {
     fn title_bar(&mut self, ui: &mut egui::Ui) {
         let (title, subtitle) = match self.tab {
             Tab::Junk => ("Basura", "Cachés, registros y archivos que se regeneran solos."),
+            Tab::Large => ("Archivos grandes", "Lo pesado o sin abrir en Descargas, Escritorio, Documentos y Películas."),
             Tab::Apps => ("Apps", "Desinstala apps junto con lo que dejan en ~/Library."),
             Tab::Memory => ("Memoria", "Qué ocupa la RAM y qué apps conviene cerrar."),
         };
@@ -494,7 +524,7 @@ impl CleanerApp {
                                 .margin(egui::Margin::symmetric(10, 6)),
                         );
                     }
-                    Tab::Junk => {}
+                    Tab::Junk | Tab::Large => {}
                 }
             });
         });
@@ -576,6 +606,7 @@ impl eframe::App for CleanerApp {
                 ui.add_space(18.0);
                 match self.tab {
                     Tab::Junk => junk_ui(ui, &mut self.junk, self.junk_ready),
+                    Tab::Large => large_ui(ui, &mut self.large, self.large_ready),
                     Tab::Apps => apps_ui(ui, &mut self.apps, self.apps_ready, &self.query, &self.home),
                     Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm),
                 }
@@ -754,6 +785,25 @@ fn junk_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
         ui.add_space(12.0);
     }
 
+    category_list(ui, cats, "Nada sale marcado: eliges tú. Clic derecho en una fila para verla en el Finder.");
+}
+
+fn large_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
+    if !ready {
+        empty_state(ui, true, "Buscando archivos grandes…", "Descargas, Escritorio, Documentos y Películas.");
+        return;
+    }
+    if cats.is_empty() {
+        empty_state(ui, false, "Nada pesado", "Ningún instalador, archivo de más de 500 MB ni archivo viejo de más de 100 MB.");
+        return;
+    }
+    stat(ui, &fmt_bytes(tally_junk(cats).1), "en archivos que quizá ya no necesitas");
+    ui.add_space(10.0);
+    category_list(ui, cats, "Son tus archivos: revísalos antes de moverlos. Clic derecho en una fila para verla en el Finder.");
+}
+
+/// Categorías plegables con casillas, de `junk_ui` y `large_ui`.
+fn category_list(ui: &mut egui::Ui, cats: &mut [Category], footer: &str) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         card(ui, |ui| {
             for (n, cat) in cats.iter_mut().enumerate() {
@@ -819,7 +869,7 @@ fn junk_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
             }
         });
         ui.add_space(10.0);
-        ui.weak("Nada sale marcado: eliges tú. Clic derecho en una fila para verla en el Finder.");
+        ui.weak(footer);
     });
 }
 
@@ -1065,6 +1115,13 @@ fn confirm_ui(ctx: &egui::Context, confirm: &Option<Confirm>, busy: bool) -> Opt
 
 fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
+}
+
+fn tally_junk_checked(cats: &[Category]) -> (usize, u64) {
+    cats.iter()
+        .flat_map(|c| &c.items)
+        .filter(|i| i.checked)
+        .fold((0, 0), |(n, b), i| (n + 1, b + i.bytes))
 }
 
 fn tally_junk(cats: &[Category]) -> (usize, u64) {
