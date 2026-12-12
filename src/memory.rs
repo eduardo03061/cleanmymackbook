@@ -87,14 +87,38 @@ pub fn quit(app_name: &str) -> Result<(), String> {
     run("osascript", &["-e", &script]).map(drop)
 }
 
-/// Vacía la caché de disco. `purge` necesita root: macOS pide la contraseña.
+/// Vacía la caché de disco. `purge` necesita root: la primera vez macOS pide la contraseña
+/// y se deja una regla de sudo solo para `/usr/sbin/purge`, así las siguientes no la piden.
 pub fn purge() -> Result<(), String> {
-    run("osascript", &["-e", PURGE_SCRIPT])
+    if run("sudo", &["-n", PURGE]).is_ok() {
+        return Ok(());
+    }
+    let user = run("id", &["-un"]).unwrap_or_default();
+    run("osascript", &["-e", &purge_script(user.trim())])
         .map(drop)
         .map_err(|e| if e.contains("(-128)") { "Cancelado.".into() } else { e })
 }
 
-const PURGE_SCRIPT: &str = "do shell script \"/usr/sbin/purge\" with prompt \"Limpiador quiere vaciar la caché de disco.\" with administrator privileges";
+const PURGE: &str = "/usr/sbin/purge";
+const SUDOERS: &str = "/etc/sudoers.d/limpiador";
+
+/// AppleScript que instala la regla (validada con visudo antes de copiarla) y corre purge.
+fn purge_script(user: &str) -> String {
+    let valid = !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    // Un nombre raro no entra en sudoers ni en el shell: solo se vacía la caché, sin recordar.
+    let install = if valid {
+        format!(
+            "f=$(mktemp) && echo '{user} ALL=(root) NOPASSWD: {PURGE}' > $f && /usr/sbin/visudo -cqf $f \
+             && install -m 0440 -o root -g wheel $f {SUDOERS}; rm -f $f; "
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "do shell script \"{install}{PURGE}\" with prompt \"Limpiador quiere vaciar la caché de disco. \
+         Solo te pedirá la contraseña esta vez.\" with administrator privileges"
+    )
+}
 
 /// (bundle id, nombre) de las apps de /Applications y ~/Applications en ejecución.
 pub fn running_apps(home: &Path) -> Vec<(String, String)> {
@@ -222,6 +246,18 @@ fn app_bundle(cmd: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purge_script_only_remembers_safe_user_names() {
+        let ok = purge_script("eduardo.h");
+        assert!(ok.contains("echo 'eduardo.h ALL=(root) NOPASSWD: /usr/sbin/purge'"));
+        assert!(ok.contains("visudo -cqf"));
+        for bad in ["", "a b", "x'; rm -rf /", "ana\"", "ñ"] {
+            let script = purge_script(bad);
+            assert!(!script.contains("sudoers"), "{bad}");
+            assert!(script.starts_with("do shell script \"/usr/sbin/purge\""), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_ps_and_bundle() {

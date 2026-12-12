@@ -3,6 +3,7 @@ mod junk;
 mod large;
 mod memory;
 mod safe;
+mod startup;
 
 use eframe::egui;
 use egui::{Color32, RichText};
@@ -107,10 +108,12 @@ struct CleanerApp {
     tab: Tab,
     junk: Vec<Category>,
     large: Vec<Category>,
+    startup: Vec<Category>,
     apps: Vec<AppEntry>,
     mem: Option<memory::MemScan>,
     junk_ready: bool,
     large_ready: bool,
+    startup_ready: bool,
     apps_ready: bool,
     /// (total, libre) del disco de arranque.
     disk: Option<(u64, u64)>,
@@ -127,6 +130,7 @@ struct CleanerApp {
 enum Tab {
     Junk,
     Large,
+    Startup,
     Apps,
     Memory,
 }
@@ -134,6 +138,7 @@ enum Tab {
 enum Msg {
     Junk(Vec<Category>),
     Large(Vec<Category>),
+    Startup(Vec<Category>),
     Apps(Vec<AppEntry>),
     Mem(Result<memory::MemScan, String>),
     /// Resultado de borrar y la lista ya actualizada.
@@ -156,6 +161,7 @@ enum Confirm {
 enum Job {
     Junk(Vec<std::path::PathBuf>),
     Large(Vec<std::path::PathBuf>),
+    Startup(Vec<std::path::PathBuf>),
     Uninstall(Vec<Uninstall>),
 }
 
@@ -167,10 +173,12 @@ impl CleanerApp {
             tab: Tab::Junk,
             junk: Vec::new(),
             large: Vec::new(),
+            startup: Vec::new(),
             apps: Vec::new(),
             mem: None,
             junk_ready: false,
             large_ready: false,
+            startup_ready: false,
             apps_ready: false,
             disk: memory::disk(),
             query: String::new(),
@@ -231,6 +239,12 @@ impl CleanerApp {
                 self.large_ready = true;
                 self.status = format!("{}, {}.", plural(n, "archivo grande"), fmt_bytes(bytes));
             }
+            Msg::Startup(cats) => {
+                let orphans = cats.iter().filter(|c| c.name == "Huérfanos").map(|c| c.items.len()).sum();
+                self.status = format!("{} de inicio, {}.", plural(tally_junk(&cats).0, "elemento"), plural(orphans, "huérfano"));
+                self.startup = cats;
+                self.startup_ready = true;
+            }
             Msg::Apps(apps) => {
                 let n = apps.len();
                 self.apps = apps;
@@ -254,6 +268,7 @@ impl CleanerApp {
         match tab {
             Tab::Junk => self.junk_ready,
             Tab::Large => self.large_ready,
+            Tab::Startup => self.startup_ready,
             Tab::Apps => self.apps_ready,
             Tab::Memory => self.mem.is_some(),
         }
@@ -265,6 +280,7 @@ impl CleanerApp {
         match self.tab {
             Tab::Junk => self.spawn(move || Msg::Junk(junk::scan(&home))),
             Tab::Large => self.spawn(move || Msg::Large(large::scan(&home))),
+            Tab::Startup => self.spawn(move || Msg::Startup(startup::scan(&home))),
             Tab::Apps => self.spawn(move || Msg::Apps(apps::scan(&home))),
             Tab::Memory => self.spawn(move || Msg::Mem(memory::scan(&home))),
         }
@@ -275,6 +291,7 @@ impl CleanerApp {
         match self.tab {
             Tab::Junk => tally_junk_checked(&self.junk),
             Tab::Large => tally_junk_checked(&self.large),
+            Tab::Startup => tally_junk_checked(&self.startup),
             Tab::Apps => self.apps.iter().filter(|a| a.checked).fold((0, 0), |(n, b), a| {
                 let left = a.leftovers.iter().filter(|l| l.checked);
                 (
@@ -335,15 +352,11 @@ impl CleanerApp {
                     job: Job::Junk(paths),
                 });
             }
-            Tab::Large => {
-                let paths = self.large.iter().flat_map(|c| &c.items).filter(|i| i.checked).map(|i| i.path.clone()).collect();
-                self.confirm = Some(Confirm::Trash {
-                    count,
-                    bytes,
-                    wiped: 0,
-                    open: Vec::new(),
-                    job: Job::Large(paths),
-                });
+            Tab::Large | Tab::Startup => {
+                let cats = if self.tab == Tab::Large { &self.large } else { &self.startup };
+                let paths = cats.iter().flat_map(|c| &c.items).filter(|i| i.checked).map(|i| i.path.clone()).collect();
+                let job = if self.tab == Tab::Large { Job::Large(paths) } else { Job::Startup(paths) };
+                self.confirm = Some(Confirm::Trash { count, bytes, wiped: 0, open: Vec::new(), job });
             }
             Tab::Apps => {
                 let items = self
@@ -403,31 +416,36 @@ impl CleanerApp {
             Confirm::Trash { job, bytes, .. } => {
                 let home = self.home.clone();
                 self.spawn(move || {
-                    let (moved, errors, fresh) = match job {
+                    const EMPTY: &str = " Vacía la Papelera para liberar ese espacio.";
+                    let (note, errors, fresh) = match job {
                         Job::Junk(paths) => (
-                            paths.iter().any(|path| !safe::is_in_trash(&home, path)),
+                            if paths.iter().all(|path| safe::is_in_trash(&home, path)) { "" } else { EMPTY },
                             junk::trash_paths(&home, &paths, safe::is_junk_item),
                             Msg::Junk(junk::scan(&home)),
                         ),
                         Job::Large(paths) => (
-                            true,
+                            EMPTY,
                             junk::trash_paths(&home, &paths, safe::is_large_file),
                             Msg::Large(large::scan(&home)),
                         ),
+                        // launchd los tiene cargados hasta cerrar sesión.
+                        Job::Startup(paths) => (
+                            " Dejan de arrancar desde tu próximo inicio de sesión.",
+                            junk::trash_paths(&home, &paths, safe::is_user_agent),
+                            Msg::Startup(startup::scan(&home)),
+                        ),
                         Job::Uninstall(items) => (
-                            true,
+                            EMPTY,
                             apps::trash_uninstalls(&home, &items),
                             Msg::Apps(apps::scan(&home)),
                         ),
                     };
-                    let mut status = if errors.is_empty() {
-                        format!("Hecho: {}.", fmt_bytes(bytes))
-                    } else {
-                        errors.join(" · ")
+                    let mut status = match (errors.is_empty(), bytes) {
+                        (false, _) => errors.join(" · "),
+                        (true, 0) => "Hecho.".into(),
+                        (true, _) => format!("Hecho: {}.", fmt_bytes(bytes)),
                     };
-                    if moved {
-                        status += " Vacía la Papelera para liberar ese espacio.";
-                    }
+                    status += note;
                     Msg::Done(status, Box::new(fresh))
                 });
             }
@@ -461,6 +479,7 @@ impl CleanerApp {
         let tabs = [
             (Tab::Junk, "🗑", "Basura", self.junk_ready.then(|| format!("{} recuperables", fmt_bytes(junk_total)))),
             (Tab::Large, "📁", "Archivos grandes", self.large_ready.then(|| fmt_bytes(large_total))),
+            (Tab::Startup, "🚀", "Inicio", self.startup_ready.then(|| plural(tally_junk(&self.startup).0, "elemento"))),
             (Tab::Apps, "📦", "Apps", self.apps_ready.then(|| plural(self.apps.len(), "app"))),
             (Tab::Memory, "⚡", "Memoria", self.mem.as_ref().map(|m| format!("Presión {}", pressure_name(m.pressure)))),
         ];
@@ -492,6 +511,7 @@ impl CleanerApp {
         let (title, subtitle) = match self.tab {
             Tab::Junk => ("Basura", "Cachés, registros y archivos que se regeneran solos."),
             Tab::Large => ("Archivos grandes", "Lo pesado o sin abrir en Descargas, Escritorio, Documentos y Películas."),
+            Tab::Startup => ("Inicio", "Agentes que se lanzan solos al iniciar sesión o arrancar el Mac."),
             Tab::Apps => ("Apps", "Desinstala apps junto con lo que dejan en ~/Library."),
             Tab::Memory => ("Memoria", "Qué ocupa la RAM y qué apps conviene cerrar."),
         };
@@ -510,7 +530,7 @@ impl CleanerApp {
                     Tab::Memory => {
                         let purge = ui
                             .add_enabled(!self.busy, egui::Button::new("Liberar caché de RAM"))
-                            .on_hover_text("Vacía la caché de archivos que macOS guarda en la RAM (ejecuta purge). Pide tu contraseña y macOS vuelve a llenarla con el uso.");
+                            .on_hover_text("Vacía la caché de archivos que macOS guarda en la RAM (ejecuta purge). La primera vez pide tu contraseña; después ya no. macOS vuelve a llenarla con el uso.");
                         if purge.clicked() {
                             let home = self.home.clone();
                             self.spawn(move || Msg::Mem(memory::purge().and_then(|()| memory::scan(&home))));
@@ -523,6 +543,11 @@ impl CleanerApp {
                                 .desired_width(200.0)
                                 .margin(egui::Margin::symmetric(10, 6)),
                         );
+                    }
+                    Tab::Startup => {
+                        if ui.button("Ítems de inicio…").on_hover_text("Abre Ajustes del Sistema, donde están los de las apps modernas.").clicked() {
+                            startup::open_login_items();
+                        }
                     }
                     Tab::Junk | Tab::Large => {}
                 }
@@ -538,7 +563,7 @@ impl CleanerApp {
             |ui| {
                 if self.tab != Tab::Memory {
                     let (count, bytes) = self.selection();
-                    let text = if count == 0 {
+                    let text = if count == 0 || bytes == 0 {
                         "Mover a la papelera".to_string()
                     } else {
                         format!("Mover a la papelera · {}", fmt_bytes(bytes))
@@ -607,6 +632,7 @@ impl eframe::App for CleanerApp {
                 match self.tab {
                     Tab::Junk => junk_ui(ui, &mut self.junk, self.junk_ready),
                     Tab::Large => large_ui(ui, &mut self.large, self.large_ready),
+                    Tab::Startup => startup_ui(ui, &mut self.startup, self.startup_ready),
                     Tab::Apps => apps_ui(ui, &mut self.apps, self.apps_ready, &self.query, &self.home),
                     Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm),
                 }
@@ -802,6 +828,23 @@ fn large_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
     category_list(ui, cats, "Son tus archivos: revísalos antes de moverlos. Clic derecho en una fila para verla en el Finder.");
 }
 
+fn startup_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
+    if !ready {
+        empty_state(ui, true, "Buscando agentes de inicio…", "~/Library/LaunchAgents, /Library/LaunchAgents y /Library/LaunchDaemons.");
+        return;
+    }
+    if cats.is_empty() {
+        empty_state(ui, false, "Nada arranca solo", "No hay agentes de inicio. Los de apps modernas están en Ítems de inicio.");
+        return;
+    }
+    category_list(
+        ui,
+        cats,
+        "Huérfanos: el programa que lanzan ya no existe, se pueden quitar sin miedo. \
+         Los del sistema solo se ven. Clic derecho para ver el .plist en el Finder.",
+    );
+}
+
 /// Categorías plegables con casillas, de `junk_ui` y `large_ui`.
 fn category_list(ui: &mut egui::Ui, cats: &mut [Category], footer: &str) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -820,7 +863,9 @@ fn category_list(ui: &mut egui::Ui, cats: &mut [Category], footer: &str) {
                         if !note.is_empty() {
                             ui.colored_label(ui.visuals().error_fg_color, note);
                         } else if count > 0 {
-                            ui.label(size_text(total).strong());
+                            if total > 0 {
+                                ui.label(size_text(total).strong());
+                            }
                             ui.weak(plural(count, "elemento"));
                         }
                     },
@@ -853,13 +898,15 @@ fn category_list(ui: &mut egui::Ui, cats: &mut [Category], footer: &str) {
                             row(
                                 ui,
                                 |ui| {
-                                    ui.label(size_text(item.bytes));
+                                    if item.bytes > 0 {
+                                        ui.label(size_text(item.bytes));
+                                    }
                                     if let Some(err) = &item.error {
                                         ui.colored_label(ui.visuals().error_fg_color, err);
                                     }
                                 },
                                 |ui| {
-                                    let check = ui.checkbox(&mut item.checked, &item.label);
+                                    let check = ui.add_enabled(item.error.is_none(), egui::Checkbox::new(&mut item.checked, &item.label));
                                     reveal_menu(&check, &item.path);
                                 },
                             );
@@ -1048,7 +1095,7 @@ fn confirm_ui(ctx: &egui::Context, confirm: &Option<Confirm>, busy: bool) -> Opt
     // Rojo solo cuando no se puede deshacer.
     let (title, body, action, fill) = match confirm {
         Confirm::Trash { count, bytes, wiped, .. } => {
-            let size = fmt_bytes(*bytes);
+            let size = if *bytes > 0 { fmt_bytes(*bytes) } else { "sin espacio que liberar".into() };
             if wiped == count {
                 (
                     "¿Vaciar la papelera?",

@@ -33,6 +33,13 @@ pub fn is_large_file(home: &Path, path: &Path) -> bool {
     path_ok(path) && large_roots(home).iter().any(|root| path != root && path.starts_with(root))
 }
 
+/// Un `.plist` directo en `~/Library/LaunchAgents`.
+pub fn is_user_agent(home: &Path, path: &Path) -> bool {
+    path_ok(path)
+        && path.parent() == Some(home.join("Library/LaunchAgents").as_path())
+        && path.extension().is_some_and(|e| e == "plist")
+}
+
 /// Hijo directo de una raíz de basura, `~/.npm/_cacache`, o `…/Firefox/Profiles/<perfil>/cache2`.
 pub fn is_junk_item(home: &Path, path: &Path) -> bool {
     if !path_ok(path) {
@@ -117,6 +124,15 @@ mod tests {
             home,
             &home.join("Library/Application Support/Firefox/Profiles/abc.default")
         ));
+    }
+
+    #[test]
+    fn user_agent_is_only_a_plist_in_launch_agents() {
+        let home = Path::new("/Users/test");
+        assert!(is_user_agent(home, &home.join("Library/LaunchAgents/com.a.plist")));
+        assert!(!is_user_agent(home, &home.join("Library/LaunchAgents/com.a.txt")));
+        assert!(!is_user_agent(home, &home.join("Library/LaunchAgents/sub/com.a.plist")));
+        assert!(!is_user_agent(home, Path::new("/Library/LaunchDaemons/com.a.plist")));
     }
 
     #[test]
