@@ -18,7 +18,13 @@ const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
 const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
 const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 const RED: Color32 = Color32::from_rgb(255, 69, 58);
-const TRACK: Color32 = Color32::from_gray(38);
+const TRACK: Color32 = Color32::from_gray(48);
+const BG: Color32 = Color32::from_gray(20);
+const SIDEBAR: Color32 = Color32::from_gray(27);
+const CARD: Color32 = Color32::from_gray(30);
+const LINE: Color32 = Color32::from_gray(44);
+const TEXT: Color32 = Color32::from_gray(232);
+const WEAK: Color32 = Color32::from_gray(145);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -35,35 +41,63 @@ fn main() -> eframe::Result {
     )
 }
 
+/// SF Pro, la fuente del sistema; si no está, se queda la de egui.
+fn system_font(ctx: &egui::Context) {
+    let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("sf".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "sf".into());
+    ctx.set_fonts(fonts);
+}
+
 fn dark_theme(ctx: &egui::Context) {
-    use egui::{Stroke, vec2};
+    use egui::{Stroke, TextStyle, vec2};
+    system_font(ctx);
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
-        for font in style.text_styles.values_mut() {
-            font.size = 14.0;
-        }
-        if let Some(h) = style.text_styles.get_mut(&egui::TextStyle::Heading) {
-            h.size = 20.0;
+        for (text_style, size) in [
+            (TextStyle::Body, 14.0),
+            (TextStyle::Button, 14.0),
+            (TextStyle::Monospace, 13.0),
+            (TextStyle::Small, 12.0),
+            (TextStyle::Heading, 24.0),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
         }
         style.spacing.item_spacing = vec2(10.0, 8.0);
-        style.spacing.button_padding = vec2(12.0, 6.0);
+        style.spacing.button_padding = vec2(14.0, 6.0);
+        style.spacing.interact_size.y = 28.0;
         style.spacing.menu_margin = egui::Margin::same(12);
 
         let v = &mut style.visuals;
-        v.panel_fill = Color32::from_gray(14);
-        v.window_fill = Color32::from_gray(22);
-        v.error_fg_color = Color32::from_rgb(235, 110, 110);
+        v.panel_fill = BG;
+        v.window_fill = Color32::from_gray(32);
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.window_corner_radius = egui::CornerRadius::same(14);
+        v.extreme_bg_color = Color32::from_gray(36);
+        v.error_fg_color = Color32::from_rgb(255, 120, 110);
         v.warn_fg_color = ORANGE;
-        v.weak_text_color = Some(Color32::from_gray(135));
-        v.selection.bg_fill = Color32::from_rgb(20, 60, 110);
+        v.weak_text_color = Some(WEAK);
+        v.selection.bg_fill = ACCENT;
         v.selection.stroke.color = Color32::WHITE;
-        v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(200);
-        v.widgets.inactive.fg_stroke.color = Color32::from_gray(200);
-        v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(70));
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(120));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        v.widgets.noninteractive.fg_stroke.color = TEXT;
+        for (w, fill) in [
+            (&mut v.widgets.inactive, 52),
+            (&mut v.widgets.hovered, 64),
+            (&mut v.widgets.active, 76),
+        ] {
+            w.fg_stroke.color = TEXT;
+            w.bg_fill = Color32::from_gray(fill);
+            w.weak_bg_fill = Color32::from_gray(fill);
+            w.bg_stroke = Stroke::NONE;
+            w.corner_radius = egui::CornerRadius::same(7);
+            w.expansion = 0.0;
+        }
     });
 }
 
@@ -82,6 +116,8 @@ struct CleanerApp {
     rx: Option<Receiver<Msg>>,
     confirm: Option<Confirm>,
     status: String,
+    /// Se cambió a una pestaña sin datos mientras otra analizaba: analizarla al terminar.
+    queued: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +170,7 @@ impl CleanerApp {
             rx: None,
             confirm: None,
             status: String::new(),
+            queued: false,
         };
         // Analizar solo lee; nada se borra sin confirmar.
         app.analyze();
@@ -159,6 +196,9 @@ impl CleanerApp {
                 self.rx = None;
                 self.busy = false;
                 self.apply(msg);
+                if std::mem::take(&mut self.queued) && !self.ready(self.tab) {
+                    self.analyze();
+                }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -367,97 +407,139 @@ impl CleanerApp {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let junk_total: u64 = self.junk.iter().flat_map(|c| &c.items).map(|i| i.bytes).sum();
-            let tabs = [
-                (Tab::Junk, "Basura", self.junk_ready.then(|| fmt_bytes(junk_total))),
-                (Tab::Apps, "Apps", self.apps_ready.then(|| self.apps.len().to_string())),
-                (Tab::Memory, "Memoria", self.mem.as_ref().filter(|m| m.pressure > 1).map(|m| pressure_name(m.pressure).into())),
-            ];
-            for (tab, name, badge) in tabs {
-                let mut text = egui::text::LayoutJob::default();
-                let body = egui::TextFormat::simple(egui::FontId::proportional(15.0), Color32::from_gray(230));
-                text.append(name, 0.0, body);
-                if let Some(badge) = badge {
-                    let weak = egui::TextFormat::simple(egui::FontId::proportional(12.0), Color32::from_gray(140));
-                    text.append(&badge, 8.0, weak);
-                }
-                if ui.selectable_label(self.tab == tab, text).clicked() && self.tab != tab {
-                    self.tab = tab;
-                    if !self.ready(tab) && !self.busy {
-                        self.analyze();
-                    }
-                }
+    fn select_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        if !self.busy {
+            self.status.clear();
+        }
+        if !self.ready(tab) {
+            if self.busy {
+                self.queued = true;
+            } else {
+                self.analyze();
             }
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Limpiador").size(18.0).strong());
+        ui.add_space(18.0);
+
+        let junk_total: u64 = self.junk.iter().flat_map(|c| &c.items).map(|i| i.bytes).sum();
+        let tabs = [
+            (Tab::Junk, "🗑", "Basura", self.junk_ready.then(|| format!("{} recuperables", fmt_bytes(junk_total)))),
+            (Tab::Apps, "📦", "Apps", self.apps_ready.then(|| plural(self.apps.len(), "app"))),
+            (Tab::Memory, "⚡", "Memoria", self.mem.as_ref().map(|m| format!("Presión {}", pressure_name(m.pressure)))),
+        ];
+        for (tab, icon, name, sub) in tabs {
+            if nav_item(ui, self.tab == tab, icon, name, sub.as_deref()).clicked() {
+                self.select_tab(tab);
+            }
+            ui.add_space(2.0);
+        }
+
+        // De abajo arriba: el disco queda pegado al pie de la barra.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            let Some((total, free)) = self.disk else {
+                return;
+            };
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(format!("de {}", fmt_bytes(total))).small().weak());
+            let used = total.saturating_sub(free);
+            let color = if free < total / 10 { RED } else { ACCENT };
+            let width = ui.available_width();
+            bar(ui, width, 6.0, &[(used as f32 / total.max(1) as f32, color)])
+                .on_hover_text("Disco de arranque. macOS puede liberar más espacio purgable por su cuenta.");
+            ui.label(RichText::new(format!("{} libres", fmt_bytes(free))).strong());
+            ui.label(RichText::new("DISCO").small().weak());
+        });
+    }
+
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let (title, subtitle) = match self.tab {
+            Tab::Junk => ("Basura", "Cachés, registros y archivos que se regeneran solos."),
+            Tab::Apps => ("Apps", "Desinstala apps junto con lo que dejan en ~/Library."),
+            Tab::Memory => ("Memoria", "Qué ocupa la RAM y qué apps conviene cerrar."),
+        };
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.heading(RichText::new(title).strong());
+                ui.weak(subtitle);
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some((total, free)) = self.disk {
-                    let used = total.saturating_sub(free);
-                    ui.weak(format!("{} libres de {}", fmt_bytes(free), fmt_bytes(total)));
-                    let color = if free < total / 10 { RED } else { ACCENT };
-                    bar(ui, 120.0, 8.0, &[(used as f32 / total.max(1) as f32, color)])
-                        .on_hover_text("Disco de arranque. macOS puede liberar más espacio purgable por su cuenta.");
-                    ui.weak("Disco");
+                let label = if self.ready(self.tab) { "Volver a analizar" } else { "Analizar" };
+                if ui.add_enabled(!self.busy, egui::Button::new(label)).on_hover_text("⌘R").clicked() {
+                    self.analyze();
+                }
+                match self.tab {
+                    Tab::Memory => {
+                        let purge = ui
+                            .add_enabled(!self.busy, egui::Button::new("Liberar caché de RAM"))
+                            .on_hover_text("Vacía la caché de archivos que macOS guarda en la RAM (ejecuta purge). Pide tu contraseña y macOS vuelve a llenarla con el uso.");
+                        if purge.clicked() {
+                            let home = self.home.clone();
+                            self.spawn(move || Msg::Mem(memory::purge().and_then(|()| memory::scan(&home))));
+                        }
+                    }
+                    Tab::Apps => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.query)
+                                .hint_text("🔍 Buscar app")
+                                .desired_width(200.0)
+                                .margin(egui::Margin::symmetric(10, 6)),
+                        );
+                    }
+                    Tab::Junk => {}
                 }
             });
         });
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let label = if self.ready(self.tab) { "Volver a analizar" } else { "Analizar" };
-            let analyze = ui
-                .add_enabled(!self.busy, egui::Button::new(label))
-                .on_hover_text("⌘R");
-            if analyze.clicked() {
-                self.analyze();
-            }
-            match self.tab {
-                Tab::Memory => {
-                    let purge = ui
-                        .add_enabled(!self.busy, egui::Button::new("Limpiar caché de disco"))
-                        .on_hover_text("Ejecuta purge. Pide tu contraseña y macOS vuelve a llenarla con el uso.");
-                    if purge.clicked() {
-                        let home = self.home.clone();
-                        self.spawn(move || Msg::Mem(memory::purge().and_then(|()| memory::scan(&home))));
+    /// Pie fijo: estado a la izquierda, acciones a la derecha.
+    fn action_bar(&mut self, ui: &mut egui::Ui) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 34.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if self.tab != Tab::Memory {
+                    let (count, bytes) = self.selection();
+                    let text = if count == 0 {
+                        "Mover a la papelera".to_string()
+                    } else {
+                        format!("Mover a la papelera · {}", fmt_bytes(bytes))
+                    };
+                    if filled(ui, !self.busy && count > 0, &text, ACCENT).clicked() {
+                        self.ask_trash();
                     }
-                }
-                Tab::Junk | Tab::Apps => {
-                    if self.tab == Tab::Apps {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .hint_text("Buscar app…")
-                                .desired_width(200.0),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (count, bytes) = self.selection();
-                        let text = if count == 0 {
-                            "Mover a la papelera".to_string()
-                        } else {
-                            format!("Mover a la papelera · {}", fmt_bytes(bytes))
-                        };
-                        if primary(ui, !self.busy && count > 0, &text).clicked() {
-                            self.ask_trash();
-                        }
-                        if self.tab == Tab::Junk {
-                            let trash: u64 = self.trash_items().map(|i| i.bytes).sum();
-                            if trash > 0 {
-                                let empty = ui
-                                    .add_enabled(!self.busy, egui::Button::new(format!("Vaciar papelera · {}", fmt_bytes(trash))))
-                                    .on_hover_text("Borra para siempre lo que ya está en la papelera.");
-                                if empty.clicked() {
-                                    self.ask_empty_trash();
-                                }
+                    if self.tab == Tab::Junk {
+                        let trash: u64 = self.trash_items().map(|i| i.bytes).sum();
+                        if trash > 0 {
+                            let empty = ui
+                                .add_enabled(!self.busy, egui::Button::new(format!("Vaciar papelera · {}", fmt_bytes(trash))))
+                                .on_hover_text("Borra para siempre lo que ya está en la papelera.");
+                            if empty.clicked() {
+                                self.ask_empty_trash();
                             }
                         }
-                        if count > 0 {
-                            ui.weak(plural(count, "seleccionado"));
-                        }
-                    });
+                    }
+                    if count > 0 {
+                        ui.label(plural(count, "seleccionado"));
+                    }
                 }
-            }
-        });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    if self.busy {
+                        ui.add(egui::Spinner::new().size(14.0));
+                    }
+                    ui.weak(&self.status);
+                });
+            },
+        );
     }
 }
 
@@ -475,27 +557,29 @@ impl eframe::App for CleanerApp {
             self.analyze();
         }
 
-        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(24, 12));
-        egui::Panel::top("header").frame(frame).show(ui, |ui| {
-            self.header(ui);
-            ui.separator();
-            self.toolbar(ui);
-        });
+        egui::Panel::left("nav")
+            .exact_size(210.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(egui::Margin::symmetric(12, 16)))
+            .show(ui, |ui| self.sidebar(ui));
 
-        egui::Panel::bottom("status").frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.add(egui::Spinner::new().size(14.0));
+        egui::Panel::bottom("actions")
+            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(28, 10)))
+            .show(ui, |ui| self.action_bar(ui));
+
+        let margin = egui::Margin { left: 28, right: 28, top: 22, bottom: 12 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(margin))
+            .show(ui, |ui| {
+                self.title_bar(ui);
+                ui.add_space(18.0);
+                match self.tab {
+                    Tab::Junk => junk_ui(ui, &mut self.junk, self.junk_ready),
+                    Tab::Apps => apps_ui(ui, &mut self.apps, self.apps_ready, &self.query, &self.home),
+                    Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm),
                 }
-                ui.weak(&self.status);
             });
-        });
-
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.tab {
-            Tab::Junk => junk_ui(ui, &mut self.junk, self.junk_ready),
-            Tab::Apps => apps_ui(ui, &mut self.apps, self.apps_ready, &self.query, &self.home),
-            Tab::Memory => mem_ui(ui, &self.mem, self.busy, &mut self.confirm),
-        });
 
         let answer = confirm_ui(ui.ctx(), &self.confirm, self.busy);
         if answer == Some(true) {
@@ -506,9 +590,34 @@ impl eframe::App for CleanerApp {
     }
 }
 
-fn primary(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, name: &str, sub: Option<&str>) -> egui::Response {
+    use egui::{Align2, FontId, pos2, vec2};
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 9, Color32::from_gray(48));
+    } else if response.hovered() {
+        painter.rect_filled(rect, 9, Color32::from_gray(36));
+    }
+    let icon_color = if selected { ACCENT } else { WEAK };
+    painter.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), icon_color);
+    let x = rect.left() + 42.0;
+    match sub {
+        Some(sub) => {
+            painter.text(pos2(x, rect.center().y - 8.0), Align2::LEFT_CENTER, name, FontId::proportional(14.0), TEXT);
+            painter.text(pos2(x, rect.center().y + 9.0), Align2::LEFT_CENTER, sub, FontId::proportional(12.0), WEAK);
+        }
+        None => {
+            painter.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), TEXT);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn filled(ui: &mut egui::Ui, enabled: bool, text: &str, fill: Color32) -> egui::Response {
     let button = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-        .fill(ACCENT)
+        .fill(fill)
         .stroke(egui::Stroke::NONE);
     ui.add_enabled(enabled, button)
 }
@@ -538,106 +647,189 @@ fn reveal_menu(response: &egui::Response, path: &Path) {
     });
 }
 
-/// Ancho fijo para que los tamaños queden en columna.
-fn size_text(bytes: u64) -> RichText {
-    RichText::new(format!("{:>9} ", fmt_bytes(bytes))).monospace().weak()
+/// Contenedor redondeado para listas; las filas van pegadas y separadas por líneas.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(14, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        });
 }
 
-fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
-    ui.add_space(60.0);
+fn divider(ui: &mut egui::Ui) {
+    ui.add(egui::Separator::default().spacing(1.0));
+}
+
+/// Fila de lista de alto fijo: `right` se pega a la derecha, `left` ocupa el resto y se recorta.
+fn row(ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui), left: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 38.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            right(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                left(ui);
+            });
+        },
+    );
+}
+
+fn size_text(bytes: u64) -> RichText {
+    RichText::new(fmt_bytes(bytes)).color(Color32::from_gray(200))
+}
+
+fn empty_state(ui: &mut egui::Ui, loading: bool, title: &str, body: &str) {
+    ui.add_space(90.0);
     ui.vertical_centered(|ui| {
-        ui.heading(title);
-        ui.add_space(4.0);
+        if loading {
+            ui.add(egui::Spinner::new().size(26.0));
+            ui.add_space(14.0);
+        }
+        ui.label(RichText::new(title).size(18.0).strong());
+        ui.add_space(2.0);
         ui.weak(body);
+    });
+}
+
+/// Número grande con su explicación al lado.
+fn stat(ui: &mut egui::Ui, value: &str, caption: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(value).size(32.0).strong());
+        ui.add_space(-2.0);
+        ui.weak(caption);
     });
 }
 
 fn junk_ui(ui: &mut egui::Ui, cats: &mut [Category], ready: bool) {
     if !ready {
-        empty_state(ui, "Buscando basura…", "Cachés, registros, papelera, Xcode, simuladores, Cargo, npm y Firefox.");
+        empty_state(ui, true, "Buscando basura…", "Cachés, registros, papelera, Xcode, simuladores, Cargo, npm y Firefox.");
         return;
     }
     if cats.is_empty() {
-        empty_state(ui, "Todo limpio", "No hay nada que limpiar ahora.");
+        empty_state(ui, false, "Todo limpio", "No hay nada que limpiar ahora.");
         return;
     }
+    let (_, total) = tally_junk(cats);
+    stat(ui, &fmt_bytes(total), "que puedes recuperar");
+    ui.add_space(10.0);
+
     let blocked = |c: &Category| {
         c.note == junk::NO_ACCESS || c.items.iter().any(|i| i.error.as_deref() == Some(junk::NO_ACCESS))
     };
     if cats.iter().any(blocked) {
         // Desde cargo run, macOS atribuye el acceso a la terminal, no a esta app.
-        let bundled = std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(".app/"));
-        let who = if bundled { "Limpiador" } else { "tu terminal" };
+        let steps = if memory::own_bundle().is_some() {
+            "Se abren Ajustes y el Finder con Limpiador seleccionada. Arrástrala a la lista de \
+             Acceso total al disco, actívala y vuelve a abrir la app."
+        } else {
+            "Desde cargo run, macOS da el permiso a tu terminal, no a Limpiador. \
+             Ábrela con ./bundle.sh para que puedas añadir Limpiador a la lista."
+        };
         egui::Frame::new()
-            .fill(Color32::from_rgb(45, 33, 12))
-            .corner_radius(8)
-            .inner_margin(12)
+            .fill(Color32::from_rgb(52, 38, 14))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.colored_label(ui.visuals().warn_fg_color, RichText::new("Hay carpetas que macOS no deja leer").strong());
-                        ui.label(format!(
-                            "Activa Acceso total al disco para {who} y vuelve a abrir la app. Te llevo directo al ajuste."
-                        ));
-                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary(ui, true, "Dar permiso…").clicked() {
+                        if filled(ui, true, "Dar permiso…", ACCENT).clicked() {
                             memory::open_full_disk_access();
                         }
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.colored_label(ORANGE, RichText::new("⚠ Hay carpetas que macOS no deja leer").strong());
+                            ui.label(steps);
+                        });
                     });
                 });
             });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
     }
+
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for cat in cats {
-            let total: u64 = cat.items.iter().map(|i| i.bytes).sum();
-            let id = ui.make_persistent_id(cat.name);
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                .show_header(ui, |ui| {
-                    let name = RichText::new(cat.name).strong();
-                    let mut usable = cat.items.iter().filter(|i| i.error.is_none()).peekable();
-                    if usable.peek().is_none() {
-                        ui.label(name);
-                    } else {
-                        let mut all = usable.all(|i| i.checked);
-                        if ui.checkbox(&mut all, name).changed() {
-                            for item in &mut cat.items {
-                                item.checked = all && item.error.is_none();
+        card(ui, |ui| {
+            for (n, cat) in cats.iter_mut().enumerate() {
+                if n > 0 {
+                    divider(ui);
+                }
+                let total: u64 = cat.items.iter().map(|i| i.bytes).sum();
+                let (note, count) = (cat.note.clone(), cat.items.len());
+                let id = ui.make_persistent_id(cat.name);
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+                row(
+                    ui,
+                    |ui| {
+                        if !note.is_empty() {
+                            ui.colored_label(ui.visuals().error_fg_color, note);
+                        } else if count > 0 {
+                            ui.label(size_text(total).strong());
+                            ui.weak(plural(count, "elemento"));
+                        }
+                    },
+                    |ui| {
+                        let (_, toggle) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::click());
+                        toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, cat.name));
+                        egui::collapsing_header::paint_default_icon(ui, state.openness(ui.ctx()), &toggle);
+                        if toggle.clicked() {
+                            state.toggle(ui);
+                        }
+                        let name = RichText::new(cat.name).strong();
+                        let mut usable = cat.items.iter().filter(|i| i.error.is_none()).peekable();
+                        if usable.peek().is_none() {
+                            ui.label(name);
+                        } else {
+                            let mut all = usable.all(|i| i.checked);
+                            if ui.checkbox(&mut all, name).changed() {
+                                for item in &mut cat.items {
+                                    item.checked = all && item.error.is_none();
+                                }
                             }
                         }
-                    }
-                    if !cat.items.is_empty() {
-                        ui.weak(format!("{} · {}", fmt_bytes(total), plural(cat.items.len(), "elemento")));
-                    }
-                    if !cat.note.is_empty() {
-                        ui.colored_label(ui.visuals().error_fg_color, &cat.note);
-                    }
-                })
-                .body(|ui| {
-                    for item in &mut cat.items {
-                        ui.horizontal(|ui| {
-                            let row = ui.checkbox(&mut item.checked, (size_text(item.bytes), &item.label));
-                            reveal_menu(&row, &item.path);
-                            if let Some(err) = &item.error {
-                                ui.colored_label(ui.visuals().error_fg_color, err);
-                            }
-                        });
-                    }
+                    },
+                );
+                state.show_body_unindented(ui, |ui| {
+                    ui.spacing_mut().indent = 32.0;
+                    ui.indent(id, |ui| {
+                        for item in &mut cat.items {
+                            divider(ui);
+                            row(
+                                ui,
+                                |ui| {
+                                    ui.label(size_text(item.bytes));
+                                    if let Some(err) = &item.error {
+                                        ui.colored_label(ui.visuals().error_fg_color, err);
+                                    }
+                                },
+                                |ui| {
+                                    let check = ui.checkbox(&mut item.checked, &item.label);
+                                    reveal_menu(&check, &item.path);
+                                },
+                            );
+                        }
+                    });
                 });
-        }
-        ui.add_space(8.0);
-        ui.weak("Clic derecho en un elemento para verlo en el Finder.");
+            }
+        });
+        ui.add_space(10.0);
+        ui.weak("Nada sale marcado: eliges tú. Clic derecho en una fila para verla en el Finder.");
     });
 }
 
 fn apps_ui(ui: &mut egui::Ui, apps: &mut [AppEntry], ready: bool, query: &str, home: &Path) {
     if !ready {
-        empty_state(ui, "Buscando apps…", "/Applications y ~/Applications, con sus restos en ~/Library.");
+        empty_state(ui, true, "Buscando apps…", "/Applications y ~/Applications, con sus restos en ~/Library.");
         return;
     }
     if apps.is_empty() {
-        empty_state(ui, "Sin apps", "No hay apps en /Applications ni en ~/Applications.");
+        empty_state(ui, false, "Sin apps", "No hay apps en /Applications ni en ~/Applications.");
         return;
     }
     let query = query.trim().to_lowercase();
@@ -647,53 +839,77 @@ fn apps_ui(ui: &mut egui::Ui, apps: &mut [AppEntry], ready: bool, query: &str, h
             || app.bundle_id.to_lowercase().contains(&query)
     };
     if !apps.iter().any(|a| matches(a)) {
-        ui.weak("Ninguna app coincide con la búsqueda.");
+        empty_state(ui, false, "Sin resultados", "Ninguna app coincide con la búsqueda.");
         return;
     }
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for app in apps.iter_mut().filter(|a| matches(a)) {
-            ui.horizontal(|ui| {
-                let row = ui.checkbox(&mut app.checked, (size_text(app.bytes), RichText::new(&app.name).strong()));
-                reveal_menu(&row, &app.path);
-                ui.weak(&app.bundle_id);
-                if !app.leftovers.is_empty() {
-                    let left: u64 = app.leftovers.iter().map(|l| l.bytes).sum();
-                    ui.weak(format!("· {}, {}", plural(app.leftovers.len(), "resto"), fmt_bytes(left)));
+        card(ui, |ui| {
+            for (n, app) in apps.iter_mut().filter(|a| matches(a)).enumerate() {
+                if n > 0 {
+                    divider(ui);
                 }
-            });
-            if app.checked {
-                ui.indent(&app.path, |ui| {
-                    if app.leftovers.is_empty() {
-                        ui.weak("Sin restos conocidos.");
-                    }
-                    for left in &mut app.leftovers {
-                        // `~/Library/…` en vez de la ruta completa.
-                        let shown = left
-                            .path
-                            .strip_prefix(home)
-                            .map(|p| format!("~/{}", p.display()))
-                            .unwrap_or_else(|_| left.path.display().to_string());
-                        let row = ui.checkbox(&mut left.checked, (size_text(left.bytes), shown));
-                        reveal_menu(&row, &left.path);
-                    }
-                });
-                ui.add_space(4.0);
+                row(
+                    ui,
+                    |ui| {
+                        ui.label(size_text(app.bytes).strong());
+                        if !app.leftovers.is_empty() {
+                            let left: u64 = app.leftovers.iter().map(|l| l.bytes).sum();
+                            ui.weak(format!("+{} en restos", fmt_bytes(left)));
+                        }
+                    },
+                    |ui| {
+                        let check = ui.checkbox(&mut app.checked, RichText::new(&app.name).strong());
+                        reveal_menu(&check, &app.path);
+                        ui.weak(&app.bundle_id);
+                    },
+                );
+                if app.checked {
+                    ui.indent(&app.path, |ui| {
+                        if app.leftovers.is_empty() {
+                            divider(ui);
+                            row(ui, |_| {}, |ui| {
+                                ui.weak("Sin restos conocidos.");
+                            });
+                        }
+                        for left in &mut app.leftovers {
+                            divider(ui);
+                            // `~/Library/…` en vez de la ruta completa.
+                            let shown = left
+                                .path
+                                .strip_prefix(home)
+                                .map(|p| format!("~/{}", p.display()))
+                                .unwrap_or_else(|_| left.path.display().to_string());
+                            row(
+                                ui,
+                                |ui| {
+                                    ui.label(size_text(left.bytes));
+                                },
+                                |ui| {
+                                    let check = ui.checkbox(&mut left.checked, RichText::new(shown).color(WEAK));
+                                    reveal_menu(&check, &left.path);
+                                },
+                            );
+                        }
+                    });
+                }
             }
-        }
+        });
+        ui.add_space(10.0);
+        ui.weak("Al marcar una app se listan sus restos. Clic derecho para verla en el Finder.");
     });
 }
 
 fn pressure_name(level: u32) -> &'static str {
     match level {
-        4 => "presión crítica",
-        2 => "presión alta",
-        _ => "presión normal",
+        4 => "crítica",
+        2 => "alta",
+        _ => "normal",
     }
 }
 
 fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm: &mut Option<Confirm>) {
     let Some(memory::MemScan { apps, total, used, compressed, cached, free, pressure }) = scan else {
-        empty_state(ui, "Leyendo memoria…", "Memoria comprimida, caché y las apps que más ocupan.");
+        empty_state(ui, true, "Leyendo memoria…", "Memoria comprimida, caché y las apps que más ocupan.");
         return;
     };
     let color = match pressure {
@@ -702,108 +918,145 @@ fn mem_ui(ui: &mut egui::Ui, scan: &Option<memory::MemScan>, busy: bool, confirm
         _ => GREEN,
     };
     ui.horizontal(|ui| {
-        ui.heading(format!("{} de RAM", fmt_bytes(*total)));
-        ui.colored_label(color, format!("● {}", pressure_name(*pressure)));
+        stat(ui, &fmt_bytes(*total), "de RAM");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::new()
+                .fill(color.gamma_multiply(0.18))
+                .corner_radius(20)
+                .inner_margin(egui::Margin::symmetric(12, 5))
+                .show(ui, |ui| {
+                    ui.colored_label(color, RichText::new(format!("● Presión {}", pressure_name(*pressure))).strong());
+                });
+        });
     });
+    ui.add_space(6.0);
     let parts = [
         ("Apps y sistema", *used, ACCENT),
         ("Comprimida", *compressed, ORANGE),
-        ("Caché", *cached, Color32::from_gray(110)),
+        ("Caché", *cached, Color32::from_gray(120)),
     ];
     let fraction = |b: u64| b as f32 / (*total).max(1) as f32;
     let segments: Vec<_> = parts.iter().map(|&(_, b, c)| (fraction(b), c)).collect();
     let width = ui.available_width();
-    bar(ui, width, 14.0, &segments);
-    ui.horizontal_wrapped(|ui| {
-        for (name, bytes, color) in parts.into_iter().chain([("Libre", *free, TRACK)]) {
-            ui.colored_label(color, "■");
-            ui.label(name);
-            ui.strong(fmt_bytes(bytes));
-            ui.add_space(14.0);
+    bar(ui, width, 12.0, &segments);
+    ui.add_space(12.0);
+    ui.columns(4, |cols| {
+        for (col, (name, bytes, color)) in cols.iter_mut().zip(parts.into_iter().chain([("Libre", *free, TRACK)])) {
+            col.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, color);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.weak(name);
+                    ui.label(RichText::new(fmt_bytes(bytes)).size(16.0).strong());
+                });
+            });
         }
     });
+    ui.add_space(6.0);
     ui.weak("La memoria comprimida solo se libera cerrando apps. La caché la reutiliza macOS sola.");
-    ui.add_space(8.0);
-    ui.separator();
+    ui.add_space(18.0);
+    ui.label(RichText::new("Apps en ejecución").size(15.0).strong());
+    ui.add_space(6.0);
     if apps.is_empty() {
-        ui.label("Ninguna app de usuario en ejecución.");
+        ui.weak("Ninguna app de usuario en ejecución.");
         return;
     }
     let max = apps.iter().map(|a| a.bytes).max().unwrap_or(1).max(1);
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for app in apps {
-            ui.horizontal(|ui| {
-                let close = ui.add_enabled(!busy, egui::Button::new("Cerrar"));
-                if close.clicked() {
-                    *confirm = Some(Confirm::Quit { name: app.name.clone() });
+        card(ui, |ui| {
+            for (n, app) in apps.iter().enumerate() {
+                if n > 0 {
+                    divider(ui);
                 }
-                ui.label(size_text(app.bytes));
-                bar(ui, 80.0, 6.0, &[(app.bytes as f32 / max as f32, ACCENT)]);
-                ui.label(&app.name);
-                if app.compressed > 0 {
-                    ui.weak(format!("{} comprimida", fmt_bytes(app.compressed)));
-                }
-            });
-        }
+                row(
+                    ui,
+                    |ui| {
+                        let close = ui.add_enabled(!busy, egui::Button::new("Cerrar").small());
+                        if close.clicked() {
+                            *confirm = Some(Confirm::Quit { name: app.name.clone() });
+                        }
+                        ui.add_space(6.0);
+                        ui.label(size_text(app.bytes).strong());
+                        bar(ui, 90.0, 6.0, &[(app.bytes as f32 / max as f32, ACCENT)]);
+                    },
+                    |ui| {
+                        ui.label(&app.name);
+                        if app.compressed > 0 {
+                            ui.weak(format!("{} comprimida", fmt_bytes(app.compressed)));
+                        }
+                    },
+                );
+            }
+        });
     });
 }
 
 fn confirm_ui(ctx: &egui::Context, confirm: &Option<Confirm>, busy: bool) -> Option<bool> {
     let confirm = confirm.as_ref()?;
     let mut answer = None;
-    let (title, body, action) = match confirm {
+    // Rojo solo cuando no se puede deshacer.
+    let (title, body, action, fill) = match confirm {
         Confirm::Trash { count, bytes, wiped, .. } => {
             let size = fmt_bytes(*bytes);
             if wiped == count {
                 (
-                    "Vaciar papelera",
+                    "¿Vaciar la papelera?",
                     format!("Se borrarán para siempre {} ({size}). No se puede deshacer.", plural(*count, "elemento")),
                     "Vaciar papelera",
+                    RED,
                 )
             } else if *wiped == 0 {
                 (
-                    "Mover a la papelera",
+                    "¿Mover a la papelera?",
                     format!("Se moverán {} ({size}). Puedes recuperarlos desde la papelera.", plural(*count, "elemento")),
                     "Mover a la papelera",
+                    ACCENT,
                 )
             } else {
                 (
-                    "Mover a la papelera",
+                    "¿Mover a la papelera?",
                     format!(
                         "{count} elementos ({size}). {wiped} ya están en la papelera y se borran para siempre; el resto se puede recuperar."
                     ),
                     "Continuar",
+                    RED,
                 )
             }
         }
         Confirm::Quit { name } => (
-            "Cerrar app",
-            format!("¿Cerrar {name}? Si tiene documentos sin guardar, te lo va a preguntar."),
+            "¿Cerrar app?",
+            format!("Se cerrará {name}. Si tiene documentos sin guardar, te lo va a preguntar."),
             "Cerrar",
+            ACCENT,
         ),
     };
-    let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
-        ui.set_max_width(380.0);
-        ui.heading(title);
-        ui.label(body);
-        if let Confirm::Trash { open, .. } = confirm
-            && !open.is_empty()
-        {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("Abiertas ahora: {}. Ciérralas antes para que no fallen; al reabrirlas regeneran lo que necesiten.", open.join(", ")),
-            );
-        }
-        ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if primary(ui, !busy, action).clicked() {
-                answer = Some(true);
+    let modal = egui::Modal::new(egui::Id::unique("confirm"))
+        .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(22))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new(title).size(18.0).strong());
+            ui.add_space(4.0);
+            ui.label(body);
+            if let Confirm::Trash { open, .. } = confirm
+                && !open.is_empty()
+            {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Abiertas ahora: {}. Ciérralas antes para que no fallen; al reabrirlas regeneran lo que necesiten.", open.join(", ")),
+                );
             }
-            if ui.button("Cancelar").clicked() {
-                answer = Some(false);
-            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if filled(ui, !busy, action, fill).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancelar").clicked() {
+                    answer = Some(false);
+                }
+            });
         });
-    });
     if modal.should_close() && answer.is_none() {
         answer = Some(false);
     }

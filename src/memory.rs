@@ -151,11 +151,23 @@ pub fn reveal(path: &Path) {
     let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
 }
 
+/// El `.app` que contiene este ejecutable; `None` desde `cargo run`.
+pub fn own_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .map(Path::to_path_buf)
+}
+
 /// Abre Ajustes del Sistema en Privacidad y seguridad → Acceso total al disco.
-/// macOS no deja que una app pida este permiso con un diálogo: solo se activa ahí.
+/// macOS no deja que una app pida este permiso con un diálogo ni la añade sola a la
+/// lista: hay que arrastrarla. Por eso también se muestra el `.app` en el Finder.
 pub fn open_full_disk_access() {
     let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
     let _ = std::process::Command::new("open").arg(url).spawn();
+    if let Some(app) = own_bundle() {
+        reveal(&app);
+    }
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<String, String> {

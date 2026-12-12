@@ -10,7 +10,15 @@ Hace falta [Rust](https://rustup.rs).
 cargo run
 ```
 
-Tres pestañas. Cada una se analiza sola la primera vez que la abres; **Volver a analizar** (⌘R) refresca. Arriba a la derecha, el espacio libre del disco. El botón azul muestra cuánto vas a mover; clic derecho en cualquier fila para verla en el Finder.
+Para darle Acceso total al disco a la app (y no a tu terminal), ábrela como `.app`:
+
+```sh
+./bundle.sh
+```
+
+Arma `target/release/Limpiador.app`, la firma localmente y la abre.
+
+Tres secciones en la barra lateral. Cada una se analiza sola la primera vez que la abres; **Volver a analizar** (⌘R) refresca. Abajo a la izquierda, el espacio libre del disco. El botón azul del pie muestra cuánto vas a mover; clic derecho en cualquier fila para verla en el Finder.
 
 **Basura.** Hijos de estas carpetas, de mayor a menor:
 
@@ -32,7 +40,7 @@ Nada sale marcado: eliges tú. Categorías plegables con su total. Si alguna app
 
 Lo que no está en la papelera se mueve con el Finder y se puede recuperar. Lo que ya está en `~/.Trash` se borra de verdad y sale desmarcado. No se siguen symlinks, no se toca `/System` y no se desinstala esta app si está en ejecución.
 
-Si una fila dice que falta Acceso total al disco: Ajustes del Sistema → Privacidad y seguridad → Acceso total al disco, y vuelve a analizar.
+Si una fila dice que falta Acceso total al disco, pulsa **Dar permiso…**: se abren Ajustes en Acceso total al disco y el Finder con Limpiador seleccionada. Arrástrala a la lista, actívala y vuelve a abrir la app. macOS no añade apps a esa lista por su cuenta. Cada `./bundle.sh` cambia la firma, así que tras recompilar puede que tengas que volver a activarla.
 
 ## Tests
 
